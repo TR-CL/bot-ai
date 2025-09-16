@@ -1,0 +1,1676 @@
+--- INICIO: tool_calling_smoke_minimal.py ---
+
+"""
+Versión MINIMAL enfocada en modelos sin tool-calls nativos (DeepSeek local vía Ollama).
+- Omite por completo el "Intento 1".
+- Solicita explícitamente un JSON canónico con `tool_calls`.
+- Parsea ese JSON desde texto, ejecuta las tools y SIEMPRE imprime un JSON final determinístico.
+
+Uso:
+  python3 tool_calling_smoke_minimal.py --model "MFDoom/deepseek-r1-tool-calling:7b" \
+      --fmt "%Y-%m-%d %H:%M" --a 7 --b 5
+
+Requisitos: pip install ollama
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import re
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional
+
+import ollama
+
+# ==========================
+# Tools
+# ==========================
+
+
+def get_time(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    return datetime.now().strftime(fmt)
+
+
+def add(a: int, b: int) -> int:
+    return int(a) + int(b)
+
+
+AVAILABLE_TOOLS: Dict[str, Callable[..., Any]] = {
+    "get_time": get_time,
+    "add": add,
+}
+
+# ==========================
+# Utilidades de parsing JSON desde texto del modelo
+# ==========================
+
+
+def _safe_json_loads(s: str) -> Optional[Any]:
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+def _extract_json_candidates(text: str) -> List[Any]:
+    candidates: List[Any] = []
+
+    # ```json ... ```
+    for m in re.finditer(r"```json\s*(\{[\s\S]*?\})\s*```", text, re.IGNORECASE):
+        obj = _safe_json_loads(m.group(1))
+        if obj is not None:
+            candidates.append(obj)
+
+    # Primer objeto {...}
+    for m in re.finditer(r"\{[\s\S]*?\}", text):
+        obj = _safe_json_loads(m.group(0))
+        if obj is not None:
+            candidates.append(obj)
+
+    return candidates
+
+
+@dataclass
+class ToolCall:
+    name: str
+    parameters: Dict[str, Any]
+
+
+def _parse_tool_calls_from_text(content: str) -> List[ToolCall]:
+    for candidate in _extract_json_candidates(content):
+        if isinstance(candidate, dict) and isinstance(
+            candidate.get("tool_calls"), list
+        ):
+            out: List[ToolCall] = []
+            for it in candidate["tool_calls"]:
+                if not isinstance(it, dict):
+                    continue
+                name = it.get("name")
+                params = it.get("parameters", {}) or {}
+                if isinstance(name, str) and isinstance(params, dict):
+                    out.append(ToolCall(name=name, parameters=params))
+            if out:
+                return out
+    return []
+
+
+def _execute_tool_calls(calls: List[ToolCall]) -> Dict[str, Any]:
+    results: Dict[str, Any] = {}
+    for call in calls:
+        fn = AVAILABLE_TOOLS.get(call.name)
+        if not fn:
+            results[call.name] = {"error": f"tool '{call.name}' not found"}
+            continue
+        try:
+            out = fn(**call.parameters)
+        except TypeError:
+            out = fn(**{k: v for k, v in call.parameters.items()})
+        results[call.name] = out
+    return results
+
+
+# ==========================
+# Main
+# ==========================
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--model", default="MFDoom/deepseek-r1-tool-calling:7b")
+    parser.add_argument("--fmt", default="%Y-%m-%d %H:%M")
+    parser.add_argument("--a", type=int, default=7)
+    parser.add_argument("--b", type=int, default=5)
+    args = parser.parse_args()
+
+    user_task = (
+        "Necesito la hora actual en formato YYYY-MM-DD HH:MM y también calcula "
+        f"{args.a}+{args.b}. Usa herramientas si lo crees necesario y devuelve un JSON final conciso."
+    )
+
+    # Pedimos explícitamente un JSON con tool_calls
+    fallback_instruction = (
+        "Devuelve SOLO un JSON con este esquema exacto, sin texto adicional ni markdown: "
+        + json.dumps(
+            {
+                "tool_calls": [
+                    {"name": "get_time", "parameters": {"fmt": args.fmt}},
+                    {"name": "add", "parameters": {"a": args.a, "b": args.b}},
+                ]
+            },
+            ensure_ascii=False,
+        )
+    )
+
+    messages = [
+        {"role": "user", "content": user_task},
+        {"role": "user", "content": fallback_instruction},
+    ]
+
+    print("python3 -m tool_calling_smoke_minimal\n")
+
+    resp = ollama.chat(model=args.model, messages=messages)
+    print("-- Respuesta del modelo (texto):\n", resp.message.content)
+
+    calls = _parse_tool_calls_from_text(resp.message.content or "")
+    if not calls:
+        print("-- No se pudieron extraer tool_calls del texto. Abortando.")
+        return
+
+    results = _execute_tool_calls(calls)
+
+    print("\n=== Resultados de herramientas ===")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+    # JSON final determinístico
+    final_json = {
+        "time": str(results.get("get_time")),
+        "sum": results.get("add"),
+    }
+    print("\n=== JSON final ===")
+    print(json.dumps(final_json, ensure_ascii=False))
+
+
+if __name__ == "__main__":
+    main()
+
+
+--- FIN: tool_calling_smoke_minimal.py ---
+
+--- INICIO: tool_calling_smoke_fallback.py ---
+
+from __future__ import annotations
+import json
+import re
+import sys
+import time
+from dataclasses import dataclass
+from datetime import datetime
+from typing import Any, Callable, Dict, List, Optional, Tuple
+
+import typer
+from pydantic import BaseModel, Field, ValidationError
+import ollama
+
+app = typer.Typer(add_completion=False)
+
+# ==========================
+# Herramientas de ejemplo
+# ==========================
+
+
+def get_time(fmt: str = "%Y-%m-%d %H:%M:%S") -> str:
+    return datetime.now().strftime(fmt)
+
+
+def add(a: int, b: int) -> int:
+    return int(a) + int(b)
+
+
+AVAILABLE_TOOLS: Dict[str, Callable[..., Any]] = {
+    "get_time": get_time,
+    "add": add,
+}
+
+
+# ==========================
+# Modelos Pydantic (validación)
+# ==========================
+class FinalPayload(BaseModel):
+    time: str
+    sum: int
+
+
+@dataclass
+class ToolCall:
+    name: str
+    parameters: Dict[str, Any]
+
+
+# ==========================
+# Utilidades
+# ==========================
+
+
+def safe_json_loads(s: str) -> Optional[Any]:
+    try:
+        return json.loads(s)
+    except Exception:
+        return None
+
+
+def extract_json_candidates(text: str) -> List[Any]:
+    candidates: List[Any] = []
+    for m in re.finditer(r"```json\s*(\{[\s\S]*?\})\s*```", text, re.IGNORECASE):
+        obj = safe_json_loads(m.group(1))
+        if obj is not None:
+            candidates.append(obj)
+    for m in re.finditer(r"\{[\s\S]*?\}", text):
+        obj = safe_json_loads(m.group(0))
+        if obj is not None:
+            candidates.append(obj)
+    return candidates
+
+
+def parse_tool_calls_from_text(content: str) -> List[ToolCall]:
+    for candidate in extract_json_candidates(content):
+        if isinstance(candidate, dict) and isinstance(
+            candidate.get("tool_calls"), list
+        ):
+            calls: List[ToolCall] = []
+            for it in candidate["tool_calls"]:
+                if not isinstance(it, dict):
+                    continue
+                name = it.get("name")
+                params = it.get("parameters", {}) or {}
+                if isinstance(name, str) and isinstance(params, dict):
+                    calls.append(ToolCall(name=name, parameters=params))
+            if calls:
+                return calls
+    return []
+
+
+def coerce_parameters(fn: Callable[..., Any], params: Dict[str, Any]) -> Dict[str, Any]:
+    """Intenta castear strings numéricos a int/float según necesita la función."""
+    import inspect
+
+    sig = inspect.signature(fn)
+    coerced = {}
+    for k, v in params.items():
+        if k not in sig.parameters:
+            coerced[k] = v
+            continue
+        annot = sig.parameters[k].annotation
+        if annot in (int, float) and isinstance(v, str):
+            try:
+                coerced[k] = int(v) if annot is int else float(v)
+                continue
+            except ValueError:
+                pass
+        coerced[k] = v
+    return coerced
+
+
+def execute_tool_calls(calls: List[ToolCall]) -> Dict[str, Any]:
+    results: Dict[str, Any] = {}
+    for call in calls:
+        fn = AVAILABLE_TOOLS.get(call.name)
+        if not fn:
+            results[call.name] = {"error": f"tool '{call.name}' not found"}
+            continue
+        try:
+            params = coerce_parameters(fn, call.parameters)
+            out = fn(**params)
+        except TypeError:
+            out = fn(**{k: v for k, v in call.parameters.items()})
+        results[call.name] = out
+    return results
+
+
+def chat_with_retry(
+    model: str,
+    messages: List[Dict[str, str]],
+    tools=None,
+    max_retries: int = 3,
+    backoff: float = 1.5,
+    timeout_s: float = 120.0,
+):
+    start = time.time()
+    attempt = 0
+    last_exc = None
+    while attempt < max_retries:
+        try:
+            # Nota: el SDK de ollama no expone timeout directo; puedes envolver con señales/hilos si necesitas hard-timeout.
+            return (
+                ollama.chat(model=model, messages=messages, tools=tools)
+                if tools
+                else ollama.chat(model=model, messages=messages)
+            )
+        except Exception as e:
+            last_exc = e
+            attempt += 1
+            if time.time() - start > timeout_s:
+                break
+            sleep_for = backoff**attempt
+            print(
+                f"[retry] fallo intento {attempt}: {e}. Reintentando en {sleep_for:.1f}s..."
+            )
+            time.sleep(sleep_for)
+    raise RuntimeError(f"ollama.chat falló tras {attempt} intentos: {last_exc}")
+
+
+# ==========================
+# Prompt por defecto
+# ==========================
+DEFAULT_USER_TASK = (
+    "Necesito la hora actual en formato YYYY-MM-DD HH:MM y también calcula 7+5. "
+    "Usa herramientas si lo crees necesario y devuelve un JSON final conciso."
+)
+
+FALLBACK_INSTRUCTION = (
+    "Devuelve SOLO un JSON con este esquema exacto, sin texto adicional ni markdown: "
+    '{"tool_calls": [ {"name": "get_time", "parameters": {"fmt": "%Y-%m-%d %H:%M"}}, '
+    '{"name": "add", "parameters": {"a": 7, "b": 5}} ]}'
+)
+
+
+# ==========================
+# Comando principal
+# ==========================
+@app.command()
+def run(
+    model: str = typer.Option("llama3.1:8b-instruct-q4_K_M", help="Modelo Ollama"),
+    user_task: str = typer.Option(DEFAULT_USER_TASK, help="Instrucción del usuario"),
+    use_fallback: bool = typer.Option(
+        True, help="Intentar modo fallback si no hay tool_calls nativos"
+    ),
+    use_model_final: bool = typer.Option(
+        False, help="Hacer segunda vuelta con el modelo para redactar JSON final"
+    ),
+):
+    messages = [{"role": "user", "content": user_task}]
+
+    print("=== Intento 1: tool-calling nativo ===")
+    try:
+        response = chat_with_retry(
+            model=model, messages=messages, tools=[get_time, add]
+        )
+    except Exception as e:
+        print(f"[error] Llamada con tools falló: {e}")
+        if not use_fallback:
+            raise
+        response = None
+
+    results: Dict[str, Any] = {}
+    native_calls = getattr(response.message, "tool_calls", None) if response else None
+
+    if native_calls:
+        print("-- Ejecutando tool_calls nativos...")
+        calls = [
+            ToolCall(name=tc.function.name, parameters=tc.function.arguments or {})
+            for tc in native_calls
+        ]
+        results = execute_tool_calls(calls)
+    else:
+        if not use_fallback:
+            print("-- No hubo tool_calls nativos y fallback desactivado. Abortando.")
+            sys.exit(2)
+        print("-- Sin tool_calls nativos. Intento fallback...")
+        messages_fb = messages + [{"role": "user", "content": FALLBACK_INSTRUCTION}]
+        fb_resp = chat_with_retry(model=model, messages=messages_fb)
+        print("-- Respuesta fallback (texto):\n", fb_resp.message.content)
+        calls = parse_tool_calls_from_text(fb_resp.message.content or "")
+        if not calls:
+            print("-- No se pudieron extraer tool_calls del texto. Abortando.")
+            sys.exit(3)
+        print("-- Ejecutando tool_calls (fallback)...")
+        results = execute_tool_calls(calls)
+
+    print("\n=== Resultados de herramientas ===")
+    print(json.dumps(results, ensure_ascii=False, indent=2))
+
+    final_json = FinalPayload(
+        time=str(results.get("get_time")), sum=int(results.get("add"))
+    )
+    print("\n=== JSON final (determinístico) ===")
+    print(final_json.model_dump_json())
+
+    if use_model_final:
+        final_messages = messages + [
+            response.message if response else {"role": "assistant", "content": ""},
+            {"role": "tool", "content": json.dumps(results, ensure_ascii=False)},
+            {
+                "role": "user",
+                "content": "Con estos resultados, devuelve SOLO un JSON final conciso con las claves: time y sum.",
+            },
+        ]
+        final = chat_with_retry(model=model, messages=final_messages)
+        print("\n=== Respuesta final (modelo) ===")
+        print(final.message.content)
+
+
+if __name__ == "__main__":
+    app()
+
+
+--- FIN: tool_calling_smoke_fallback.py ---
+
+--- INICIO: generar_txt.py ---
+
+# importa la librería del sistema operativo
+import os
+
+# --- CONFIGURACIÓN ---
+# Directorio raíz del proyecto que quieres escanear. '.' significa el directorio actual.
+DIRECTORIO_RAIZ = "."
+
+# Nombre del archivo de salida donde se guardará todo el código.
+ARCHIVO_SALIDA = "proyecto_completo.txt"
+
+# Extensiones de archivo que quieres incluir en el resultado.
+# Puedes agregar más, por ejemplo: ('.py', '.html', '.css', '.js')
+EXTENSIONES_INCLUIDAS = (".py",)
+
+# Directorios que quieres ignorar durante el escaneo.
+# Es buena práctica excluir entornos virtuales, cachés y carpetas de git.
+DIRECTORIOS_EXCLUIDOS = {"__pycache__", ".venv", ".git", "node_modules", ".idea"}
+# --- FIN DE LA CONFIGURACIÓN ---
+
+
+def generar_texto_del_proyecto():
+    """
+    Recorre el directorio del proyecto y consolida los archivos de código
+    en un único archivo de texto.
+    """
+    print(f"Iniciando el escaneo del proyecto en: '{os.path.abspath(DIRECTORIO_RAIZ)}'")
+    print(f"El resultado se guardará en: '{ARCHIVO_SALIDA}'")
+
+    # Abrimos el archivo de salida en modo escritura ('w').
+    # 'encoding='utf-8'' es importante para manejar caracteres especiales.
+    with open(ARCHIVO_SALIDA, "w", encoding="utf-8") as archivo_final:
+        # os.walk() es un generador que "camina" por el árbol de directorios.
+        for raiz, dirs, archivos in os.walk(DIRECTORIO_RAIZ):
+
+            # --- Excluir directorios no deseados ---
+            # Modificamos la lista de directorios 'in-place' para que os.walk()
+            # no entre en ellos.
+            dirs[:] = [d for d in dirs if d not in DIRECTORIOS_EXCLUIDOS]
+
+            # Iteramos sobre cada archivo encontrado en el directorio actual.
+            for nombre_archivo in archivos:
+                # Verificamos si el archivo tiene una de las extensiones deseadas.
+                if nombre_archivo.endswith(EXTENSIONES_INCLUIDAS):
+
+                    # Construimos la ruta completa del archivo.
+                    ruta_completa = os.path.join(raiz, nombre_archivo)
+
+                    print(f"Agregando archivo: {ruta_completa}")
+
+                    # Escribimos el encabezado con la ruta del archivo.
+                    # Usamos os.path.normpath para limpiar la ruta (ej. ./app -> app)
+                    archivo_final.write(
+                        f"--- INICIO: {os.path.normpath(ruta_completa)} ---\n\n"
+                    )
+
+                    try:
+                        # Abrimos el archivo de código fuente en modo lectura ('r').
+                        with open(
+                            ruta_completa, "r", encoding="utf-8"
+                        ) as archivo_codigo:
+                            # Leemos todo el contenido y lo escribimos en el archivo final.
+                            contenido = archivo_codigo.read()
+                            archivo_final.write(contenido)
+
+                    except Exception as e:
+                        # Si hay un error al leer un archivo, lo registramos.
+                        archivo_final.write(f"*** ERROR AL LEER ESTE ARCHIVO: {e} ***")
+
+                    # Escribimos un pie de página para separar claramente los archivos.
+                    archivo_final.write(
+                        f"\n\n--- FIN: {os.path.normpath(ruta_completa)} ---\n\n"
+                    )
+
+    print("\n¡Proceso completado con éxito!")
+    print(f"Tu proyecto ha sido consolidado en el archivo '{ARCHIVO_SALIDA}'.")
+
+
+# --- Ejecutar la función principal ---
+if __name__ == "__main__":
+    generar_texto_del_proyecto()
+
+
+--- FIN: generar_txt.py ---
+
+--- INICIO: app/db.py ---
+
+from motor.motor_asyncio import AsyncIOMotorClient
+from .config import settings
+
+_client: AsyncIOMotorClient | None = None
+
+
+def get_client() -> AsyncIOMotorClient:
+    global _client
+    if _client is None:
+        _client = AsyncIOMotorClient(settings.mongo_uri)
+    return _client
+
+
+async def get_db():
+    client = get_client()
+    return client[settings.mongo_db]
+
+
+--- FIN: app/db.py ---
+
+--- INICIO: app/config.py ---
+
+from typing import Optional
+from typing_extensions import Literal
+from pydantic_settings import BaseSettings
+
+
+class Settings(BaseSettings):
+
+    stage: Literal["dev", "prd"] = "dev"
+    log_file_path: str = "app.log"
+
+    message_ttl_seconds: int = 60 * 60 * 24 * 30
+
+    app_port: int = 8080
+    app_log_level: str = "info"
+
+    mongo_uri: str = "mongodb://localhost:27017"
+    mongo_db: str = "whatsapp_bot"
+
+    ollama_host: str = "http://localhost:11434"
+    ollama_model: str = "llama3.1:8b-instruct-q4_K_M"
+
+    bot_name: str = "TuRepuestero"
+
+    prompts_path: str = "app/prompts.json"
+
+    llm_provider: str = "ollama"
+    llm_concurrency: int = 8  # máx. llamadas LLM simultáneas
+    llm_request_timeout_seconds: int = 60 * 60  # timeout por request al LLM
+    llm_semaphore_acquire_ms: int = 200  # cuánto espero para entrar a la cola
+
+    google_api_key: str = ""
+    google_search_engine_id: str = ""
+
+    class Config:
+        env_file = ".env"
+        env_prefix = ""
+
+
+settings = Settings()
+
+
+--- FIN: app/config.py ---
+
+--- INICIO: app/logging_config.py ---
+
+import logging
+from logging.config import dictConfig
+from .config import settings
+
+LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+
+
+def get_logging_config() -> dict:
+    """
+    Construye la configuración de logging dinámicamente
+    basándose en las variables de entorno.
+    """
+    handlers = {
+        "console": {
+            "class": "logging.StreamHandler",
+            "formatter": "default",
+            "level": "DEBUG",
+        },
+        "file": {
+            "class": "logging.handlers.RotatingFileHandler",
+            "formatter": "default",
+            "filename": settings.log_file_path,
+            "maxBytes": 1024 * 1024 * 5,  # 5 MB por archivo
+            "backupCount": 5,  # Mantiene 5 archivos de respaldo
+            "level": "INFO",  # En archivo, guardamos desde nivel INFO
+        },
+    }
+
+    # Seleccionamos el handler a usar basado en la variable de entorno
+    active_handler = "file" if settings.stage == "dev" else "console"
+
+    return {
+        "version": 1,
+        "disable_existing_loggers": False,
+        "formatters": {
+            "default": {"format": LOG_FORMAT},
+        },
+        "handlers": handlers,
+        "root": {"level": "INFO", "handlers": [active_handler]},
+        "loggers": {
+            "app": {"level": "DEBUG", "handlers": [active_handler], "propagate": False},
+            "app.llm": {
+                "level": "DEBUG",
+                "handlers": [active_handler],
+                "propagate": False,
+            },
+            "app.tools": {
+                "level": "DEBUG",
+                "handlers": [active_handler],
+                "propagate": False,
+            },
+            "app.services": {
+                "level": "DEBUG",
+                "handlers": [active_handler],
+                "propagate": False,
+            },
+            "app.decorators": {
+                "level": "DEBUG",
+                "handlers": [active_handler],
+                "propagate": False,
+            },
+        },
+    }
+
+
+def setup_logging():
+    """Carga la configuración de logging."""
+    config = get_logging_config()
+    dictConfig(config)
+
+    if settings.stage == "dev":
+        logging.getLogger("uvicorn").setLevel(logging.WARNING)
+        logging.getLogger("uvicorn.error").setLevel(logging.WARNING)
+        logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
+    else:
+        logging.getLogger("uvicorn").setLevel(logging.INFO)
+        logging.getLogger("uvicorn.error").setLevel(logging.INFO)
+        logging.getLogger("uvicorn.access").setLevel(logging.INFO)
+
+
+--- FIN: app/logging_config.py ---
+
+--- INICIO: app/main.py ---
+
+from fastapi import FastAPI, Request
+from fastapi.responses import JSONResponse
+from .db import get_db
+from .schemas.whatsapp import WhatsAppWebhook
+from .services.whatsapp_service import WhatsAppService
+from .logging_config import setup_logging
+
+app = FastAPI(title="WhatsApp Bot (Local MVP)")
+
+
+@app.on_event("startup")
+async def startup_event():
+    setup_logging()
+    db = await get_db()
+    app.state.whatsapp_service = WhatsAppService(db)
+    await app.state.whatsapp_service.ensure_ready()
+
+
+@app.get("/health")
+async def health():
+    return {"status": "ok"}
+
+
+@app.post("/webhook/whatsapp")
+async def whatsapp_webhook(request: Request):
+    payload = await request.json()
+    data = WhatsAppWebhook.from_raw(payload)
+
+    first_msg = data.entry[0].changes[0].value.messages[0]
+
+    service: WhatsAppService = app.state.whatsapp_service
+    result = await service.handle_incoming_message(first_msg.model_dump())
+    return JSONResponse(result)
+
+
+--- FIN: app/main.py ---
+
+--- INICIO: app/tools/google_search_tool.py ---
+
+import logging
+from typing import Any, Dict, List, Optional
+
+import httpx
+from ..config import settings
+
+# Definimos la "especificación" de la herramienta para el LLM
+GOOGLE_SEARCH_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "search_google_for_oem",
+        "description": "Busca en Google el número de parte (OEM) para un vehículo específico cuando no se encuentra en el inventario local. Úsalo como último recurso.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "query": {
+                    "type": "string",
+                    "description": "La consulta de búsqueda optimizada. Ejemplo: 'OEM correa de distribución Hyundai Elantra 2007 G4GC'",
+                },
+            },
+            "required": ["query"],
+        },
+    },
+}
+
+
+class GoogleSearchTool:
+    def __init__(self, api_key: str, search_engine_id: str):
+        self.api_key = api_key
+        self.search_engine_id = search_engine_id
+        self.base_url = "https://www.googleapis.com/customsearch/v1"
+        self.log = logging.getLogger("app.tools.google")
+
+    async def search(self, query: str, num_results: int = 5) -> List[Dict[str, str]]:
+        """Realiza la búsqueda y devuelve una lista simplificada de resultados."""
+        if not self.api_key or not self.search_engine_id:
+            self.log.warning("Google Search API Key o CX no están configurados.")
+            return [{"error": "Google Search no está configurado."}]
+
+        params = {
+            "key": self.api_key,
+            "cx": self.search_engine_id,
+            "q": query,
+            "num": num_results,
+        }
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(self.base_url, params=params)
+                response.raise_for_status()
+
+            data = response.json()
+            results = data.get("items", [])
+
+            # Simplificamos los resultados para el LLM
+            simplified_results = [
+                {
+                    "title": item.get("title"),
+                    "link": item.get("link"),
+                    "snippet": item.get("snippet"),
+                }
+                for item in results
+            ]
+            self.log.info(
+                f"Google search for '{query}' returned {len(simplified_results)} results."
+            )
+            return simplified_results
+
+        except httpx.HTTPStatusError as e:
+            self.log.error(f"Error en la API de Google Search: {e.response.text}")
+            return [
+                {"error": f"Error en la API de Google Search: {e.response.status_code}"}
+            ]
+        except Exception as e:
+            self.log.error(f"Error inesperado en Google Search: {e}")
+            return [{"error": "Error inesperado durante la búsqueda en Google."}]
+
+    async def dispatch(self, name: str, arguments: Dict[str, Any]):
+        if name == "search_google_for_oem":
+            return await self.search(**arguments)
+        raise ValueError(f"Herramienta no encontrada en GoogleSearchTool: {name}")
+
+
+--- FIN: app/tools/google_search_tool.py ---
+
+--- INICIO: app/tools/parts_tools.py ---
+
+from typing import Any, Dict, List, Optional
+from pymongo import DESCENDING
+from motor.motor_asyncio import AsyncIOMotorDatabase
+import logging
+
+DETAILS_SEARCH_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "search_parts_by_details",
+        "description": "Busca repuestos por descripción, modelo y año. Úsalo cuando NO tengas un número de parte OEM.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "part_description": {"type": "string"},
+                "vehicle_brand": {"type": "string"},
+                "vehicle_model": {"type": "string"},
+                "vehicle_year": {"type": "integer"},
+                "oem": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+            },
+            "required": ["part_description", "vehicle_model", "vehicle_year"],
+        },
+    },
+}
+
+OEM_SEARCH_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "search_parts_by_oem",
+        "description": "Busca un repuesto EXACTO usando su número de parte (OEM). Es la forma más precisa de buscar.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "oem": {
+                    "type": "string",
+                    "description": "El número de parte OEM del repuesto.",
+                },
+            },
+            "required": ["oem"],
+        },
+    },
+}
+
+
+class PartsTool:
+    def __init__(self, db: AsyncIOMotorDatabase):
+        self.col = db["products"]
+        self.log = logging.getLogger("app.tools.parts")
+
+    async def ensure_indexes(self):
+        await self.col.create_index("oem", unique=False)
+        await self.col.create_index("models.brand", unique=False)
+        await self.col.create_index("models.model", unique=False)
+        await self.col.create_index("models.range.start", unique=False)
+        await self.col.create_index("models.range.end", unique=False)
+
+    # ---------- helpers ----------
+    @staticmethod
+    def _mk_regex(val: Optional[str]) -> Optional[Dict[str, Any]]:
+        return {"$regex": val, "$options": "i"} if val else None
+
+    async def _by_oem(self, oem: str, limit: int) -> List[Dict[str, Any]]:
+        limit = int(limit or 8)
+        q = {"oem": {"$regex": f"^{oem}$", "$options": "i"}}
+        self.log.debug({"event": "parts.by_oem", "oem": oem, "limit": limit})
+        cur = self.col.find(q).limit(limit)
+        return [d async for d in cur]
+
+    async def _by_semantics(
+        self,
+        part_description: Optional[str],
+        vehicle_brand: Optional[str],
+        vehicle_model: Optional[str],
+        vehicle_year: Optional[int],
+        limit: int,
+    ) -> List[Dict[str, Any]]:
+        limit = int(limit or 8)
+        and_terms: List[Dict[str, Any]] = []
+
+        used_text = False
+        if part_description and len(part_description.split()) >= 2:
+            used_text = True
+            text_q = {"$text": {"$search": part_description}}
+            and_terms.append(text_q)
+            if vehicle_brand:
+                and_terms.append({"models.brand": self._mk_regex(vehicle_brand)})
+            q = {"$and": and_terms} if and_terms else text_q
+            cur = self.col.find(q, {"score": {"$meta": "textScore"}})
+            cur = cur.sort(
+                [("score", {"$meta": "textScore"}), ("stocks.available", DESCENDING)]
+            ).limit(limit)
+            res = [d async for d in cur]
+            if res:
+                return res
+
+        # Fallback a regex si no usamos $text o no devolvió resultados
+        and_terms = []
+        if not used_text and part_description:
+            and_terms.append({"description": self._mk_regex(part_description)})
+        if vehicle_brand:
+            and_terms.append({"models.brand": self._mk_regex(vehicle_brand)})
+
+        # Compatibilidad por modelo/año
+        model_filters: List[Dict[str, Any]] = []
+        if vehicle_model:
+            for kw in vehicle_model.split():
+                model_filters.append({"models.model": self._mk_regex(kw)})
+        if vehicle_year is not None:
+            model_filters.append({"models.range.start": {"$lte": vehicle_year}})
+            model_filters.append(
+                {
+                    "$or": [
+                        {"models.range.end": {"$gte": vehicle_year}},
+                        {"models.range.end": None},
+                        {"models.range.end": {"$exists": False}},
+                    ]
+                }
+            )
+        if model_filters:
+            and_terms.extend(model_filters)
+
+        q = {"$and": and_terms} if and_terms else {}
+        if not q:
+            return []
+        cur = self.col.find(q).limit(limit)
+        return [d async for d in cur]
+
+    # ---------- API principal ----------
+    async def search_intelligent(
+        self,
+        part_description: str | None = None,
+        vehicle_brand: str | None = None,
+        vehicle_model: str | None = None,
+        vehicle_year: int | None = None,
+        oem: str | None = None,
+        limit: int = 8,
+    ) -> List[Dict[str, Any]]:
+        if oem and isinstance(oem, str) and oem.lower() != "nan":
+            found = await self._by_oem(oem.strip(), limit)
+            if found:
+                return found
+
+        return await self._by_semantics(
+            part_description, vehicle_brand, vehicle_model, vehicle_year, limit
+        )
+
+    async def dispatch(self, name: str, arguments: Dict[str, Any]):
+        if name == "search_parts":
+            return await self.search_intelligent(**arguments)
+        raise ValueError(f"Tool not found: {name}")
+
+
+--- FIN: app/tools/parts_tools.py ---
+
+--- INICIO: app/llm/ollama_client.py ---
+
+import json
+from typing import Any, Dict, List, Optional, Tuple
+import httpx
+import logging
+from datetime import datetime, date
+from app.llm.base import LLMClient
+from bson import ObjectId
+from ..config import settings
+from ..utils.serializers import json_default, slim_parts
+
+
+class OllamaClient(LLMClient):
+    def __init__(self, host: str | None = None, model: str | None = None):
+        self.host = host or settings.ollama_host
+        self.model = model or settings.ollama_model
+        self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
+        self.log = logging.getLogger("app.llm.ollama")
+
+    # ---------- sanitización de args ----------
+    @staticmethod
+    def _coerce_int(v):
+        if v in (None, ""):
+            return None
+        try:
+            return int(v)
+        except Exception:
+            return None
+
+    def _sanitize_tool_args(self, arguments: dict) -> dict:
+        clean = {}
+        for k, v in (arguments or {}).items():
+            if v == "":
+                v = None
+            if k in {"limit", "vehicle_year"}:
+                v = self._coerce_int(v)
+            clean[k] = v
+        return clean
+
+    # ---------- chat base ----------
+    async def _chat(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: Optional[List[Dict[str, Any]]] = None,
+    ) -> Dict[str, Any]:
+        payload: Dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": False,
+        }
+        if tools:
+            payload["tools"] = tools
+        self.log.debug(
+            {
+                "event": "ollama.request",
+                "url": f"{self.host}/api/chat",
+                "has_tools": bool(tools),
+            }
+        )
+        r = await self._http.post(f"{self.host}/api/chat", json=payload)
+        r.raise_for_status()
+        data = r.json()
+        self.log.debug({"event": "ollama.response", "keys": list(data.keys())})
+        return data
+
+    @staticmethod
+    def _extract_tool_calls(resp: Dict[str, Any]) -> List[Dict[str, Any]]:
+        # Estilo Ollama nativo
+        tc = resp.get("message", {}).get("tool_calls")
+        if tc:
+            return tc
+        # Fallback: algunos modelos devuelven texto con JSON
+        try:
+            content = resp.get("message", {}).get("content") or resp.get(
+                "choices", [{}]
+            )[0].get("message", {}).get("content", "")
+            if content:
+                data = json.loads(content)
+                if isinstance(data, dict) and isinstance(data.get("tool_calls"), list):
+                    return data["tool_calls"]
+        except Exception:
+            pass
+        return []
+
+    # ---------- JSON default para tool->assistant ----------
+    @staticmethod
+    def _json_default(o):
+        if isinstance(o, (datetime, date)):
+            return o.isoformat()
+        if ObjectId and isinstance(o, ObjectId):
+            return str(o)
+        return str(o)
+
+    # ---------- orquestación con tools ----------
+    async def chat_with_tools(
+        self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], tool_executor
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """
+        1) Llama al LLM con tools
+        2) Si hay tool_calls, ejecuta y arma segundo turno
+        3) Devuelve (assistant_content, debug_steps)
+        """
+        debug: List[Dict[str, Any]] = []
+
+        # Primer turno
+        self.log.info("llm.chat start (turn=1)")
+        resp1 = await self._chat(messages, tools)
+        debug.append({"stage": "model_first", "raw": resp1})
+        tool_calls = self._extract_tool_calls(resp1)
+        self.log.info({"event": "tool_calls.detected", "count": len(tool_calls)})
+
+        if not tool_calls:
+            content = resp1.get("message", {}).get("content") or resp1.get(
+                "choices", [{}]
+            )[0].get("message", {}).get("content", "")
+            return content, debug
+
+        # Ejecutar tools
+        tool_results = []
+        for call in tool_calls:
+            fn = call.get("function", {})
+            name = fn.get("name")
+            arguments = fn.get("arguments")
+            self.log.debug({"event": "tool_call", "name": name, "arguments": arguments})
+
+            if isinstance(arguments, str):
+                try:
+                    arguments = json.loads(arguments)
+                except Exception:
+                    arguments = {}
+
+            clean_args = self._sanitize_tool_args(arguments or {})
+            result = await tool_executor(name, clean_args)
+
+            if name == "search_parts":
+                result = slim_parts(result)
+
+            tool_results.append(
+                {
+                    "tool_call_id": call.get("id"),
+                    "name": name,
+                    "arguments": clean_args,
+                    "result": result,
+                }
+            )
+            self.log.debug(
+                {
+                    "event": "tool_result",
+                    "name": name,
+                    "size": len(result) if hasattr(result, "__len__") else "n/a",
+                }
+            )
+
+        debug.append({"stage": "tools_executed", "results": tool_results})
+
+        # Segundo turno: role=tool
+        messages2 = list(messages)
+        for tr in tool_results:
+            messages2.append(
+                {
+                    "role": "tool",
+                    "name": tr["name"],
+                    "content": json.dumps(
+                        tr["result"], ensure_ascii=False, default=json_default
+                    ),
+                }
+            )
+
+        self.log.info("llm.chat start (turn=2)")
+        resp2 = await self._chat(messages2, tools)
+        debug.append({"stage": "model_second", "raw": resp2})
+        content = resp2.get("message", {}).get("content") or resp2.get("choices", [{}])[
+            0
+        ].get("message", {}).get("content", "")
+        return content, debug
+
+
+--- FIN: app/llm/ollama_client.py ---
+
+--- INICIO: app/llm/base.py ---
+
+from abc import ABC, abstractmethod
+from typing import Any, Dict, List, Tuple
+
+
+class LLMClient(ABC):
+    """
+    Define la interfaz que todos los clientes de LLM deben implementar.
+    """
+
+    @abstractmethod
+    async def chat_with_tools(
+        self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], tool_executor
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """
+        Debe ejecutar el ciclo completo de chat con herramientas y devolver
+        la respuesta final del asistente y los pasos de depuración.
+        """
+        pass
+
+
+--- FIN: app/llm/base.py ---
+
+--- INICIO: app/decorators/retries.py ---
+
+import asyncio
+import logging
+from functools import wraps
+import httpx
+
+
+def retry_on_exception(
+    max_retries: int = 3, delay: int = 2, exception_to_catch=httpx.TimeoutException
+):
+    def decorator(func):
+        @wraps(func)
+        async def wrapper(*args, **kwargs):
+            for attempt in range(max_retries):
+                try:
+                    return await func(*args, **kwargs)
+                except exception_to_catch as e:
+                    logging.getLogger("app.decorators").warning(
+                        f"Attempt {attempt + 1}/{max_retries} failed: {e}"
+                    )
+                    if attempt < max_retries - 1:
+                        await asyncio.sleep(delay)
+                    else:
+                        logging.getLogger("app.decorators").error(
+                            f"Function failed after {max_retries} retries."
+                        )
+                        raise e
+
+        return wrapper
+
+    return decorator
+
+
+--- FIN: app/decorators/retries.py ---
+
+--- INICIO: app/decorators/idempotency.py ---
+
+from functools import wraps
+import logging
+
+
+def idempotency_check(func):
+    @wraps(func)
+    async def wrapper(self, whatsapp_msg, *args, **kwargs):
+        session_id = whatsapp_msg.get("from_") or whatsapp_msg.get("from") or "unknown"
+        body = whatsapp_msg.get("text", {}).get("body", "").strip()
+
+        fingerprint = self.idempotency_repo.create_fingerprint(session_id, body)
+        is_new = await self.idempotency_repo.check_and_set(fingerprint)
+
+        if not is_new:
+            logging.getLogger("app.decorators").warning(
+                f"Duplicate fingerprint: {fingerprint}. Ignoring."
+            )
+            return {"ok": True, "reply": {"status": "ignored_duplicate_content"}}
+
+        return await func(self, whatsapp_msg, *args, **kwargs)
+
+    return wrapper
+
+
+--- FIN: app/decorators/idempotency.py ---
+
+--- INICIO: app/decorators/__init__.py ---
+
+from .idempotency import idempotency_check
+from .retries import retry_on_exception
+
+
+--- FIN: app/decorators/__init__.py ---
+
+--- INICIO: app/utils/serializers.py ---
+
+from datetime import datetime, date
+
+try:
+    from bson import ObjectId
+except Exception:
+    ObjectId = tuple()
+
+
+def json_default(o):
+    if isinstance(o, (datetime, date)):
+        return o.isoformat()
+    if ObjectId and isinstance(o, ObjectId):
+        return str(o)
+    return str(o)
+
+
+def slim_parts(items: list[dict]) -> list[dict]:
+    out = []
+    for d in items[:10]:
+        models = d.get("models") or []
+        m0 = models[0] if isinstance(models, list) and models else {}
+        rng = (m0.get("range") or {}) if isinstance(m0, dict) else {}
+        out.append(
+            {
+                "product_id": d.get("product_id"),
+                "description": d.get("description"),
+                "brand_piece": d.get("brand"),
+                "oem": d.get("oem"),
+                "vehicle_model": m0.get("model"),
+                "year_start": rng.get("start"),
+                "year_end": rng.get("end"),
+                "stock": (
+                    (d.get("stocks") or {}).get("available")
+                    if isinstance(d.get("stocks"), dict)
+                    else d.get("stock")
+                ),
+                "price": d.get("price") or d.get("prices"),
+            }
+        )
+    return out
+
+
+--- FIN: app/utils/serializers.py ---
+
+--- INICIO: app/utils/prompt_loader.py ---
+
+import json
+import logging
+import os
+import threading
+from typing import Any, Dict
+
+from app.config import settings
+
+log = logging.getLogger("app.prompts")
+
+_DEFAULT_SYSTEM = "Eres TuRepuestero. Si hay OEM, búscalo directo. Si no hay VIN ni OEM, pide marca, modelo, año, motor y pieza."
+
+
+class PromptLoader:
+    """Carga perezosa y con autoreload (por mtime) de prompts JSON."""
+
+    def __init__(self, path: str):
+        self.path = path
+        self._mtime: float | None = None
+        self._cache: Dict[str, Any] = {}
+        self._lock = threading.Lock()
+
+    def _load_from_disk(self) -> Dict[str, Any]:
+        with open(self.path, "r", encoding="utf-8") as f:
+            return json.load(f)
+
+    def _maybe_reload(self) -> None:
+        try:
+            st = os.stat(self.path)
+        except FileNotFoundError:
+            if self._mtime is None:
+                log.warning("prompts file missing: %s (using defaults)", self.path)
+            return
+        if self._mtime != st.st_mtime:
+            try:
+                data = self._load_from_disk()
+                with self._lock:
+                    self._cache = data
+                    self._mtime = st.st_mtime
+                log.info("prompts loaded: %s (mtime=%s)", self.path, self._mtime)
+            except Exception:
+                log.exception("failed to load prompts from %s", self.path)
+
+    def get(self, key: str, default: Any = None) -> Any:
+        self._maybe_reload()
+        with self._lock:
+            return self._cache.get(key, default)
+
+
+_loader = PromptLoader(settings.prompts_path)
+
+
+def get_system_prompt() -> str:
+    return _loader.get("system_prompt", _DEFAULT_SYSTEM)
+
+
+--- FIN: app/utils/prompt_loader.py ---
+
+--- INICIO: app/repositories/idempotency_repo.py ---
+
+import hashlib
+from datetime import datetime, timezone
+import pymongo
+from pymongo.errors import DuplicateKeyError
+
+
+class IdempotencyRepository:
+    def __init__(self, db):
+        self.col = db["idempotency_locks"]
+
+    async def ensure_indexes(self, ttl_seconds: int = 20):
+        """Crea un índice único en el fingerprint y un índice TTL."""
+        await self.col.create_index("fingerprint", unique=True)
+        await self.col.create_index("createdAt", expireAfterSeconds=ttl_seconds)
+
+    @staticmethod
+    def create_fingerprint(session_id: str, content: str) -> str:
+        """Crea una huella digital única para el usuario y el contenido."""
+        raw = f"{session_id.strip()}:{content.strip().lower()}"
+        return hashlib.sha256(raw.encode()).hexdigest()
+
+    async def check_and_set(self, fingerprint: str) -> bool:
+        """
+        Intenta insertar el fingerprint. Devuelve True si es nuevo, False si es duplicado.
+        """
+        doc = {"fingerprint": fingerprint, "createdAt": datetime.now(timezone.utc)}
+        try:
+            await self.col.insert_one(doc)
+            return True
+        except DuplicateKeyError:
+            return False
+
+
+--- FIN: app/repositories/idempotency_repo.py ---
+
+--- INICIO: app/repositories/message_repo.py ---
+
+from typing import Any, Dict, List
+from datetime import datetime
+
+
+class MessageRepository:
+    def __init__(self, db):
+        self.col = db["messages"]
+
+    async def append_message(
+        self,
+        session_id: str,
+        role: str,
+        content: str,
+        raw: Dict[str, Any] | None = None,
+    ):
+        doc = {
+            "session_id": session_id,
+            "role": role,  # "user" | "assistant" | "tool"
+            "content": content,
+            "raw": raw or {},
+            "created_at": datetime.utcnow(),
+        }
+        await self.col.insert_one(doc)
+
+    async def get_thread(
+        self, session_id: str, limit: int = 30
+    ) -> List[Dict[str, Any]]:
+        cursor = (
+            self.col.find({"session_id": session_id}).sort("created_at", 1).limit(limit)
+        )
+        return [d async for d in cursor]
+
+
+--- FIN: app/repositories/message_repo.py ---
+
+--- INICIO: app/schemas/whatsapp.py ---
+
+from pydantic import BaseModel
+from typing import List, Optional, Literal, Any
+
+
+class WhatsAppText(BaseModel):
+    body: str
+
+
+class WhatsAppMessage(BaseModel):
+    id: str
+    from_: str | None = None
+    timestamp: Optional[str] = None
+    type: Literal["text"] = "text"
+    text: WhatsAppText
+
+
+class WhatsAppValue(BaseModel):
+    messaging_product: Literal["whatsapp"] = "whatsapp"
+    contacts: Optional[list] = None
+    messages: List[WhatsAppMessage]
+
+
+class WhatsAppChange(BaseModel):
+    value: WhatsAppValue
+    field: str
+
+
+class WhatsAppEntry(BaseModel):
+    id: str
+    changes: List[WhatsAppChange]
+
+
+class WhatsAppWebhook(BaseModel):
+    object: str
+    entry: List[WhatsAppEntry]
+
+    @classmethod
+    def from_raw(cls, payload: Any) -> "WhatsAppWebhook":
+        for entry in payload.get("entry", []):
+            for change in entry.get("changes", []):
+                value = change.get("value", {})
+                messages = value.get("messages", [])
+                for m in messages:
+                    if "from" in m:
+                        m["from_"] = m.pop("from")
+        return cls.model_validate(payload)
+
+
+--- FIN: app/schemas/whatsapp.py ---
+
+--- INICIO: app/scripts/parts_smoke.py ---
+
+import os
+import asyncio
+import json
+import argparse
+from motor.motor_asyncio import AsyncIOMotorClient
+
+from app.tools.parts_tools import PartsTool
+from app.config import settings
+
+
+async def main():
+    parser = argparse.ArgumentParser(
+        description="Smoke test de PartsTool.search_intelligent"
+    )
+    parser.add_argument("--oem", type=str, default=None)
+    parser.add_argument("--part", dest="part_description", type=str, default=None)
+    parser.add_argument("--brand", dest="vehicle_brand", type=str, default=None)
+    parser.add_argument("--model", dest="vehicle_model", type=str, default=None)
+    parser.add_argument("--year", dest="vehicle_year", type=int, default=None)
+    parser.add_argument("--limit", type=int, default=8)
+    args = parser.parse_args()
+
+    mongo_uri = (
+        os.getenv("MONGO_URI", settings.mongo_uri)
+        if hasattr(settings, "mongo_uri")
+        else os.getenv("MONGO_URI", "mongodb://localhost:27017")
+    )
+    mongo_db = (
+        os.getenv("MONGO_DB", settings.mongo_db)
+        if hasattr(settings, "mongo_db")
+        else os.getenv("MONGO_DB", "whatsapp_bot")
+    )
+
+    client = AsyncIOMotorClient(mongo_uri)
+    db = client[mongo_db]
+
+    tool = PartsTool(db)
+    await tool.ensure_indexes()
+
+    results = await tool.search_intelligent(
+        part_description=args.part_description,
+        vehicle_brand=args.vehicle_brand,
+        vehicle_model=args.vehicle_model,
+        vehicle_year=args.vehicle_year,
+        oem=args.oem,
+        limit=args.limit,
+    )
+
+    # Salida amigable (no volcamos documentos completos si tienen muchas claves)
+    def slim(doc):
+        return {
+            "product_id": doc.get("product_id"),
+            "description": doc.get("description"),
+            "brand_piece": doc.get("brand"),
+            "oem": doc.get("oem"),
+            "first_model": (
+                (doc.get("models") or [{}])[0]
+                if isinstance(doc.get("models"), list) and doc.get("models")
+                else None
+            ),
+        }
+
+    print(json.dumps([slim(r) for r in results], ensure_ascii=False, indent=2))
+
+
+if __name__ == "__main__":
+    asyncio.run(main())
+
+
+--- FIN: app/scripts/parts_smoke.py ---
+
+--- INICIO: app/services/whatsapp_service.py ---
+
+import logging
+from typing import Any, Dict
+
+import httpx
+
+from app.decorators.idempotency import idempotency_check
+from app.decorators.retries import retry_on_exception
+from app.llm.base import LLMClient
+from app.repositories.idempotency_repo import IdempotencyRepository
+from app.tools.google_search_tool import GOOGLE_SEARCH_TOOL_SPEC, GoogleSearchTool
+from ..config import settings
+from ..repositories.message_repo import MessageRepository
+from ..tools.parts_tools import (
+    DETAILS_SEARCH_TOOL_SPEC,
+    OEM_SEARCH_TOOL_SPEC,
+    PartsTool,
+)
+from ..llm.ollama_client import OllamaClient
+from ..utils.prompt_loader import (
+    _loader as prompts,
+)
+
+
+def get_llm_client() -> LLMClient:
+    """Factory para instanciar el cliente LLM correcto."""
+    provider = settings.llm_provider.lower()
+    if provider == "ollama":
+        return OllamaClient()
+    else:
+        raise ValueError(f"Proveedor de LLM no soportado: {provider}")
+
+
+class WhatsAppService:
+    def __init__(self, db):
+        self.db = db
+        self.msg_repo = MessageRepository(db)
+        self.idempotency_repo = IdempotencyRepository(db)
+        self.parts_tool = PartsTool(db)
+        self.google_search_tool = GoogleSearchTool(
+            api_key=settings.google_api_key,
+            search_engine_id=settings.google_search_engine_id,
+        )
+        self.llm = get_llm_client()
+        self.log = logging.getLogger("app.services.whatsapp")
+
+    async def ensure_ready(self):
+        await self.parts_tool.ensure_indexes()
+
+    async def _tool_dispatcher(self, name: str, arguments: Dict[str, Any]):
+        """
+        Despachador central que recibe la llamada del LLM y la dirige
+        a la herramienta correcta.
+        """
+        self.log.info(
+            {"event": "tool_dispatch.received", "name": name, "args": arguments}
+        )
+        if name == "search_parts":
+            return await self.parts_tool.dispatch(name, arguments)
+        elif name == "search_google_for_oem":
+            return await self.google_search_tool.dispatch(name, arguments)
+        else:
+            self.log.error(f"Se intentó llamar a una herramienta desconocida: {name}")
+            return {"error": f"Herramienta desconocida: {name}"}
+
+    @retry_on_exception(max_retries=3)
+    async def _process_llm_interaction(self, messages):
+        """Función interna que maneja la lógica del LLM."""
+        tools = [
+            DETAILS_SEARCH_TOOL_SPEC,
+            OEM_SEARCH_TOOL_SPEC,
+            GOOGLE_SEARCH_TOOL_SPEC,
+        ]
+        text, debug = await self.llm.chat_with_tools(
+            messages,
+            tools,
+            self._tool_dispatcher,
+        )
+        return text, debug
+
+    @idempotency_check
+    async def handle_incoming_message(
+        self, whatsapp_msg: Dict[str, Any]
+    ) -> Dict[str, Any]:
+        assistant_text = None
+        debug_info = {}
+        # Extraer datos mínimos
+        wa_id = whatsapp_msg.get("from_") or whatsapp_msg.get("from") or "unknown"
+        body = whatsapp_msg.get("text", {}).get("body", "").strip()
+        session_id = wa_id
+
+        # Guardar mensaje entrante
+        self.log.info({"event": "wa.incoming", "wa_id": wa_id, "body": body})
+        await self.msg_repo.append_message(session_id, "user", body, raw=whatsapp_msg)
+
+        # Construcción del historial
+        history_docs = await self.msg_repo.get_thread(session_id, limit=20)
+        system_prompt = prompts.get("system_prompt")
+        messages = [{"role": "system", "content": system_prompt}]
+        for doc in history_docs:
+            messages.append({"role": doc["role"], "content": doc["content"]})
+
+        # Llamada al LLM
+        try:
+            assistant_text, debug_info = await self._process_llm_interaction(messages)
+
+        except httpx.TimeoutException:
+            self.log.error("LLM interaction failed after all retries.")
+            responses = prompts.get("bot_responses", {})
+            assistant_text = responses.get(
+                "error_after_retries_user", "Ocurrió un error."
+            )
+            debug_info = {"error": "Timeout after max retries"}
+
+        # Guardar respuesta y devolver
+        await self.msg_repo.append_message(
+            session_id, "assistant", assistant_text or ""
+        )
+        self.log.info(
+            {
+                "event": "wa.reply",
+                "wa_id": wa_id,
+                "body": assistant_text,
+                "len": len(assistant_text or ""),
+            }
+        )
+        fake_outgoing = {
+            "messaging_product": "whatsapp",
+            "to": wa_id,
+            "type": "text",
+            "text": {"body": assistant_text},
+        }
+        return {"ok": True, "reply": fake_outgoing, "debug": debug_info}
+
+
+--- FIN: app/services/whatsapp_service.py ---
+
