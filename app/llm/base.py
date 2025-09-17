@@ -16,3 +16,13 @@ class LLMClient(ABC):
         la respuesta final del asistente y los pasos de depuración.
         """
         pass
+
+    @abstractmethod
+    async def extract_data_from_text(
+        self, user_text: str, system_prompt: str
+    ) -> Dict[str, Any]:
+        """
+        Debe tomar un texto de usuario y un prompt, y forzar al LLM a devolver
+        un JSON estructurado con los datos extraídos.
+        """
+        pass

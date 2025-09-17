@@ -18,6 +18,7 @@ class Settings(BaseSettings):
 
     ollama_host: str = "http://localhost:11434"
     ollama_model: str = "llama3.1:8b-instruct-q4_K_M"
+    ollama_tool_mode: Literal["native", "fallback"] = "native"
 
     bot_name: str = "TuRepuestero"
 
@@ -25,7 +26,7 @@ class Settings(BaseSettings):
 
     llm_provider: str = "ollama"
     llm_concurrency: int = 8  # máx. llamadas LLM simultáneas
-    llm_request_timeout_seconds: int = 300  # 5 minutos de timeout por request al LLM
+    llm_request_timeout_seconds: int = 300
     llm_semaphore_acquire_ms: int = 200  # cuánto espero para entrar a la cola
 
     google_api_key: str = ""

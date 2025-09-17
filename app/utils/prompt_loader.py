@@ -1,54 +1,46 @@
 import json
 import logging
 import os
-import threading
-from typing import Any, Dict
-
-from app.config import settings
 
 log = logging.getLogger("app.prompts")
 
-_DEFAULT_SYSTEM = "Eres TuRepuestero. Si hay OEM, búscalo directo. Si no hay VIN ni OEM, pide marca, modelo, año, motor y pieza."
+PROMPTS_DIR = "app/prompts"
 
 
-class PromptLoader:
-    """Carga perezosa y con autoreload (por mtime) de prompts JSON."""
-
-    def __init__(self, path: str):
-        self.path = path
-        self._mtime: float | None = None
-        self._cache: Dict[str, Any] = {}
-        self._lock = threading.Lock()
-
-    def _load_from_disk(self) -> Dict[str, Any]:
-        with open(self.path, "r", encoding="utf-8") as f:
-            return json.load(f)
-
-    def _maybe_reload(self) -> None:
-        try:
-            st = os.stat(self.path)
-        except FileNotFoundError:
-            if self._mtime is None:
-                log.warning("prompts file missing: %s (using defaults)", self.path)
-            return
-        if self._mtime != st.st_mtime:
-            try:
-                data = self._load_from_disk()
-                with self._lock:
-                    self._cache = data
-                    self._mtime = st.st_mtime
-                log.info("prompts loaded: %s (mtime=%s)", self.path, self._mtime)
-            except Exception:
-                log.exception("failed to load prompts from %s", self.path)
-
-    def get(self, key: str, default: Any = None) -> Any:
-        self._maybe_reload()
-        with self._lock:
-            return self._cache.get(key, default)
+def _read_file(filename: str, default: str = "") -> str:
+    """Helper to read a file from the prompts directory."""
+    path = os.path.join(PROMPTS_DIR, filename)
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return f.read()
+    except FileNotFoundError:
+        log.warning("Prompt file not found: %s. Using default.", path)
+        return default
+    except Exception:
+        log.exception("Failed to load prompt from %s", path)
+        return default
 
 
-_loader = PromptLoader(settings.prompts_path)
+def _read_json_file(filename: str, default: dict = None) -> dict:
+    """Helper to read and parse a JSON file."""
+    content = _read_file(filename, default="{}")
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        log.exception("Failed to parse JSON from %s", filename)
+        return default or {}
 
 
 def get_system_prompt() -> str:
-    return _loader.get("system_prompt", _DEFAULT_SYSTEM)
+    """Loads the main system prompt from a markdown file."""
+    return _read_file("system.md", "Eres un asistente de ventas de repuestos.")
+
+
+def get_data_extraction_prompt() -> str:
+    """Loads the data extraction prompt from a markdown file."""
+    return _read_file("data_extraction.md", "Extrae datos a un JSON.")
+
+
+def get_bot_responses() -> dict:
+    """Loads structured bot responses from a JSON file."""
+    return _read_json_file("bot_responses.json", {})

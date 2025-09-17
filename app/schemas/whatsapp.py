@@ -1,4 +1,4 @@
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from typing import List, Optional, Literal, Any
 
 
@@ -8,7 +8,7 @@ class WhatsAppText(BaseModel):
 
 class WhatsAppMessage(BaseModel):
     id: str
-    from_: str | None = None
+    from_number: str = Field(..., alias="from")  # More idiomatic Pydantic
     timestamp: Optional[str] = None
     type: Literal["text"] = "text"
     text: WhatsAppText
@@ -33,14 +33,3 @@ class WhatsAppEntry(BaseModel):
 class WhatsAppWebhook(BaseModel):
     object: str
     entry: List[WhatsAppEntry]
-
-    @classmethod
-    def from_raw(cls, payload: Any) -> "WhatsAppWebhook":
-        for entry in payload.get("entry", []):
-            for change in entry.get("changes", []):
-                value = change.get("value", {})
-                messages = value.get("messages", [])
-                for m in messages:
-                    if "from" in m:
-                        m["from_"] = m.pop("from")
-        return cls.model_validate(payload)

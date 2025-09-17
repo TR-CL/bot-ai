@@ -1,174 +1,267 @@
+import asyncio
 import json
-from typing import Any, Dict, List, Optional, Tuple
-import httpx
+import re
 import logging
-from datetime import datetime, date
+from typing import Any, Dict, List, Optional, Tuple
+
+import httpx
 from app.llm.base import LLMClient
-from bson import ObjectId
 from ..config import settings
 from ..utils.serializers import json_default, slim_parts
+from ..decorators import log_execution
 
 
 class OllamaClient(LLMClient):
-    def __init__(self, host: str | None = None, model: str | None = None):
+    """
+    Cliente para Ollama que gestiona la comunicación, el parsing de JSON,
+    y la ejecución de tool-calls, tanto en modo nativo como en fallback.
+    """
+
+    _SLIMMABLE_TOOLS = {"search_parts_by_details", "search_parts_by_oem"}
+
+    def __init__(self, host: Optional[str] = None, model: Optional[str] = None):
         self.host = host or settings.ollama_host
         self.model = model or settings.ollama_model
-        self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
+        self.tool_mode = settings.ollama_tool_mode
+        self._max_concurrency = settings.llm_concurrency
+        self._sem = asyncio.Semaphore(self._max_concurrency)
+        timeout_s = settings.llm_request_timeout_seconds
+        limits = httpx.Limits(
+            max_keepalive_connections=self._max_concurrency,
+            max_connections=self._max_concurrency,
+        )
+        self._http = httpx.AsyncClient(timeout=timeout_s, limits=limits)
         self.log = logging.getLogger("app.llm.ollama")
 
-    # ---------- sanitización de args ----------
-    @staticmethod
-    def _coerce_int(v):
-        if v in (None, ""):
-            return None
-        try:
-            return int(v)
-        except Exception:
-            return None
-
-    def _sanitize_tool_args(self, arguments: dict) -> dict:
-        clean = {}
-        for k, v in (arguments or {}).items():
-            if v == "":
-                v = None
-            if k in {"limit", "vehicle_year"}:
-                v = self._coerce_int(v)
-            clean[k] = v
-        return clean
-
-    # ---------- chat base ----------
     async def _chat(
         self,
         messages: List[Dict[str, Any]],
         tools: Optional[List[Dict[str, Any]]] = None,
+        json_format: bool = False,
     ) -> Dict[str, Any]:
+        """Método privado para realizar la llamada POST a la API de Ollama."""
         payload: Dict[str, Any] = {
             "model": self.model,
             "messages": messages,
             "stream": False,
         }
-        if tools:
+        if tools and self.tool_mode == "native":
             payload["tools"] = tools
-        self.log.debug(
-            {
-                "event": "ollama.request",
-                "url": f"{self.host}/api/chat",
-                "has_tools": bool(tools),
-            }
-        )
-        r = await self._http.post(f"{self.host}/api/chat", json=payload)
-        r.raise_for_status()
-        data = r.json()
-        self.log.debug({"event": "ollama.response", "keys": list(data.keys())})
-        return data
+        if json_format:
+            payload["format"] = "json"
+
+        self.log.debug({"event": "ollama.request", "msg_count": len(messages)})
+        try:
+            async with self._sem:
+                r = await self._http.post(f"{self.host}/api/chat", json=payload)
+            r.raise_for_status()
+            return r.json()
+        except httpx.HTTPError as e:
+            status_code = getattr(e, "response", None) and getattr(
+                e.response, "status_code", None
+            )
+            self.log.error(
+                {
+                    "event": "ollama.http_error",
+                    "error_type": type(e).__name__,
+                    "detail": str(e),
+                    "status_code": status_code,
+                }
+            )
+            raise
 
     @staticmethod
-    def _extract_tool_calls(resp: Dict[str, Any]) -> List[Dict[str, Any]]:
-        # Estilo Ollama nativo
-        tc = resp.get("message", {}).get("tool_calls")
-        if tc:
-            return tc
-        # Fallback: algunos modelos devuelven texto con JSON
-        try:
-            content = resp.get("message", {}).get("content") or resp.get(
-                "choices", [{}]
-            )[0].get("message", {}).get("content", "")
-            if content:
-                data = json.loads(content)
+    def _extract_json_candidates_from_text(text: str) -> List[Any]:
+        """Extrae todos los posibles bloques JSON de una cadena de texto."""
+        candidates = []
+
+        json_block_pattern = r"```(?:json)?\s*({[\s\S]*?})\s*```"
+        for match in re.finditer(json_block_pattern, text, re.IGNORECASE):
+            try:
+                candidates.append(json.loads(match.group(1)))
+            except json.JSONDecodeError:
+                continue
+        # Prioridad 2: Cualquier objeto JSON suelto {...}
+        if not candidates:
+            json_object_pattern = r"\{[\s\S]*?\}"
+            for match in re.finditer(json_object_pattern, text):
+                try:
+                    candidates.append(json.loads(match.group(0)))
+                except json.JSONDecodeError:
+                    continue
+        return candidates
+
+    def _extract_tool_calls_from_response(
+        self, resp: Dict[str, Any]
+    ) -> List[Dict[str, Any]]:
+        """Extrae las llamadas a herramientas, ya sea de la estructura nativa o del texto."""
+        # Intento 1: Extraer de la estructura nativa `message.tool_calls`
+        native_calls = (resp.get("message") or {}).get("tool_calls")
+        if isinstance(native_calls, list) and native_calls:
+            self.log.info("Tool calls extracted from native structure.")
+            return native_calls
+
+        # Intento 2: Extraer de `message.content` (modo fallback)
+        content = (resp.get("message") or {}).get("content", "")
+        if content:
+            json_candidates = self._extract_json_candidates_from_text(content)
+            for data in json_candidates:
                 if isinstance(data, dict) and isinstance(data.get("tool_calls"), list):
+                    self.log.info("Tool calls extracted from JSON in content.")
                     return data["tool_calls"]
-        except Exception:
-            pass
+
+        self.log.info("No tool calls found in the response.")
         return []
 
-    # ---------- JSON default para tool->assistant ----------
-    @staticmethod
-    def _json_default(o):
-        if isinstance(o, (datetime, date)):
-            return o.isoformat()
-        if ObjectId and isinstance(o, ObjectId):
-            return str(o)
-        return str(o)
-
-    # ---------- orquestación con tools ----------
-    async def chat_with_tools(
-        self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]], tool_executor
-    ) -> Tuple[str, List[Dict[str, Any]]]:
-        """
-        1) Llama al LLM con tools
-        2) Si hay tool_calls, ejecuta y arma segundo turno
-        3) Devuelve (assistant_content, debug_steps)
-        """
-        debug: List[Dict[str, Any]] = []
-
-        # Primer turno
-        self.log.info("llm.chat start (turn=1)")
-        resp1 = await self._chat(messages, tools)
-        debug.append({"stage": "model_first", "raw": resp1})
-        tool_calls = self._extract_tool_calls(resp1)
-        self.log.info({"event": "tool_calls.detected", "count": len(tool_calls)})
-
-        if not tool_calls:
-            content = resp1.get("message", {}).get("content") or resp1.get(
-                "choices", [{}]
-            )[0].get("message", {}).get("content", "")
-            return content, debug
-
-        # Ejecutar tools
-        tool_results = []
-        for call in tool_calls:
-            fn = call.get("function", {})
-            name = fn.get("name")
-            arguments = fn.get("arguments")
-            self.log.debug({"event": "tool_call", "name": name, "arguments": arguments})
-
-            if isinstance(arguments, str):
+    def _sanitize_tool_args(self, arguments: Optional[dict]) -> dict:
+        """Limpia y normaliza los argumentos antes de pasarlos a las herramientas."""
+        if not isinstance(arguments, dict):
+            return {}
+        clean: Dict[str, Any] = {}
+        for k, v in arguments.items():
+            if isinstance(v, str):
+                v = v.strip()
+                if v.lower() in {"", "nan", "null", "none"}:
+                    v = None
+            if k == "limit" and v is not None:
                 try:
-                    arguments = json.loads(arguments)
-                except Exception:
-                    arguments = {}
+                    v = max(1, min(50, int(v)))
+                except (ValueError, TypeError):
+                    v = 8
+            elif k == "vehicle_year" and v is not None:
+                try:
+                    v = int(v)
+                except (ValueError, TypeError):
+                    v = None
+            clean[k] = v
+        return clean
 
-            clean_args = self._sanitize_tool_args(arguments or {})
+    async def _execute_tool_calls(
+        self, tool_calls: List[Dict[str, Any]], tool_executor
+    ) -> List[Dict[str, Any]]:
+        """Ejecuta una lista de llamadas a herramientas en paralelo."""
+
+        async def _process_call(call: Dict[str, Any]) -> Dict[str, Any]:
+            fn_data = call.get("function", {})
+            name = fn_data.get("name")
+            arguments = fn_data.get("arguments", {})
+
+            # Adaptador para el formato no-nativo { "name": "...", "parameters": {...} }
+            if not name:
+                name = call.get("name")
+                arguments = call.get("parameters", call.get("arguments", {}))
+
+            if not name:
+                return {}  # Ignorar llamada malformada
+
+            clean_args = self._sanitize_tool_args(arguments)
             result = await tool_executor(name, clean_args)
 
-            if name == "search_parts":
+            if name in self._SLIMMABLE_TOOLS:
                 result = slim_parts(result)
 
-            tool_results.append(
-                {
-                    "tool_call_id": call.get("id"),
-                    "name": name,
-                    "arguments": clean_args,
-                    "result": result,
-                }
-            )
-            self.log.debug(
-                {
-                    "event": "tool_result",
-                    "name": name,
-                    "size": len(result) if hasattr(result, "__len__") else "n/a",
-                }
-            )
+            return {
+                "tool_call_id": call.get("id"),
+                "name": name,
+                "arguments": clean_args,
+                "result": result,
+            }
 
-        debug.append({"stage": "tools_executed", "results": tool_results})
+        tasks = [_process_call(call) for call in tool_calls]
+        results = await asyncio.gather(*tasks)
+        return [r for r in results if r]
 
-        # Segundo turno: role=tool
-        messages2 = list(messages)
+    @staticmethod
+    def _append_tool_results_to_messages(
+        base_messages: List[Dict[str, Any]], tool_results: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Agrega los resultados de las herramientas al historial de mensajes."""
+        msgs = list(base_messages)
         for tr in tool_results:
-            messages2.append(
+            msgs.append(
                 {
                     "role": "tool",
-                    "name": tr["name"],
                     "content": json.dumps(
                         tr["result"], ensure_ascii=False, default=json_default
                     ),
                 }
             )
+        return msgs
 
-        self.log.info("llm.chat start (turn=2)")
-        resp2 = await self._chat(messages2, tools)
-        debug.append({"stage": "model_second", "raw": resp2})
-        content = resp2.get("message", {}).get("content") or resp2.get("choices", [{}])[
-            0
-        ].get("message", {}).get("content", "")
-        return content, debug
+    @log_execution
+    async def chat_with_tools(
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
+        tool_executor,
+    ) -> Tuple[str, List[Dict[str, Any]]]:
+        """
+        Orquesta el ciclo completo de chat con herramientas:
+        1. Llama al LLM.
+        2. Extrae y ejecuta las herramientas.
+        3. Llama al LLM de nuevo con los resultados para obtener la respuesta final.
+        """
+        debug_steps: List[Dict[str, Any]] = []
+
+        # --- Primer turno: LLM decide qué herramientas usar ---
+        resp1 = await self._chat(messages, tools)
+        debug_steps.append({"stage": "model_turn_1", "raw_response": resp1})
+
+        tool_calls = self._extract_tool_calls_from_response(resp1)
+        if not tool_calls:
+            final_content = (resp1.get("message") or {}).get("content", "")
+            return final_content, debug_steps
+
+        # --- Ejecución de Herramientas ---
+        tool_results = await self._execute_tool_calls(tool_calls, tool_executor)
+        debug_steps.append({"stage": "tool_execution", "results": tool_results})
+
+        # --- Segundo turno: LLM genera la respuesta final ---
+        messages_with_results = self._append_tool_results_to_messages(
+            messages + [resp1["message"]], tool_results
+        )
+        resp2 = await self._chat(messages_with_results, tools)
+        debug_steps.append({"stage": "model_turn_2", "raw_response": resp2})
+
+        final_content = (resp2.get("message") or {}).get("content", "")
+        return final_content, debug_steps
+
+    @log_execution
+    async def extract_data_from_text(
+        self, user_text: str, system_prompt: str
+    ) -> Dict[str, Any]:
+        """
+        Usa el LLM para extraer un JSON estructurado de un texto,
+        siguiendo las instrucciones de un system_prompt específico.
+        """
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        response_data = {}
+        try:
+            response_data = await self._chat(messages, json_format=True)
+            content_str = (response_data.get("message") or {}).get("content", "{}")
+            extracted_json = json.loads(content_str)
+            if isinstance(extracted_json, dict):
+                return extracted_json
+            self.log.warning(
+                {
+                    "event": "ollama.extract_data.not_a_dict",
+                    "raw_content": content_str,
+                }
+            )
+            return {}
+        except json.JSONDecodeError:
+            self.log.error(
+                {
+                    "event": "ollama.extract_data.json_decode_error",
+                    "raw_content": (response_data.get("message") or {}).get("content"),
+                }
+            )
+            return {}
+        except Exception:
+            self.log.error(
+                {"event": "ollama.extract_data.unexpected_error"}, exc_info=True
+            )
+            return {}

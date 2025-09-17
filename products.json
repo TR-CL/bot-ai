@@ -1,0 +1,158 @@
+{
+  "_id": "f7f454b2-c2e0-4dee-82a1-84ceb8d33c4a",
+  "product_id": "84197",
+  "brand": "I.B.I.",
+  "cost": 1045,
+  "country": "USA",
+  "provider": "noriega",
+  "suppliers_code": ["84197"],
+  "description": "Perno Caliper Trasero",
+  "oem": {
+    "$numberDouble": "NaN"
+  },
+  "features": "TRAS DER IZQ",
+  "pictures": ["https://repuestos-todo.s3.amazonaws.com/84197/1.jpg"],
+  "relations": [],
+  "models": [
+    {
+      "brand": "MITSUBISHI",
+      "model": "LANCER EVO 2000 4B11 CZ4A",
+      "range": {
+        "start": 2014,
+        "end": 2014
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "BAJA 2500 EJ253 SOHC",
+      "range": {
+        "start": 2003,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "FORESTER 2000 EJ202 SOHC",
+      "range": {
+        "start": 1999,
+        "end": 2002
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "FORESTER 2500 EJ255 DOHC",
+      "range": {
+        "start": 2002,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "IMPREZA 2000 EJ201 GD9E",
+      "range": {
+        "start": 2001,
+        "end": 2008
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "IMPREZA 2500 R EJ257 DOHC",
+      "range": {
+        "start": 2003,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "LEGACY 2000 EJ201",
+      "range": {
+        "start": 2000,
+        "end": 2003
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "LEGACY 2500 EJ25 BE9A",
+      "range": {
+        "start": 2000,
+        "end": 2003
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "LEGACY 2500 EJ251 BH9A",
+      "range": {
+        "start": 2000,
+        "end": 2004
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "LEGACY 3000 EZ30 DOHC",
+      "range": {
+        "start": 2004,
+        "end": 2009
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "OUTBACK 2500 EJ251 JF1BH9",
+      "range": {
+        "start": 1999,
+        "end": 2004
+      }
+    },
+    {
+      "brand": "SUBARU",
+      "model": "OUTBACK 3000 EZ30 DOHC",
+      "range": {
+        "start": 2002,
+        "end": 2003
+      }
+    }
+  ],
+  "extras": [
+    "TRAS DER IZQ",
+    "PP2510 PP2519",
+    "62.0MM X M 8X 1.00 X 00MM X 8.4MM",
+    "62.0MM X M 8X 1.00 X 00MM X 8.4MM"
+  ],
+  "extra_features": {},
+  "multiples": 0,
+  "pictures_ids": [
+    {
+      "id": "802131-MLC78655000747_082024"
+    }
+  ],
+  "mercadolibre": {
+    "pictures_ids": [
+      {
+        "id": "802131-MLC78655000747_082024"
+      }
+    ],
+    "category_id": "MLC445790",
+    "sync_date": "2025-06-15"
+  },
+  "odoo": {},
+  "created_at": {
+    "$date": "2025-06-12T22:17:35.037Z"
+  },
+  "updated_at": {
+    "$date": "2025-06-12T22:17:35.037Z"
+  },
+  "old_title": "Perno Caliper Trasero",
+  "process_status": {
+    "replace_title": true,
+    "published": true,
+    "updated_attributes": true,
+    "stock_sync_date": {
+      "$date": "2025-09-14T02:15:32.608Z"
+    }
+  },
+  "stocks": {
+    "available": true,
+    "exists": true,
+    "price": 1045,
+    "processed": true
+  }
+}

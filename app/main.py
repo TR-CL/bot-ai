@@ -1,19 +1,20 @@
-from fastapi import FastAPI, Request
+import logging
+from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import JSONResponse
-from .db import get_db
-from .schemas.whatsapp import WhatsAppWebhook
+
+from .schemas.whatsapp import WhatsAppWebhook, WhatsAppMessage
 from .services.whatsapp_service import WhatsAppService
 from .logging_config import setup_logging
+from .dependencies import get_whatsapp_service
+
+setup_logging()
 
 app = FastAPI(title="WhatsApp Bot (Local MVP)")
 
 
 @app.on_event("startup")
 async def startup_event():
-    setup_logging()
-    db = await get_db()
-    app.state.whatsapp_service = WhatsAppService(db)
-    await app.state.whatsapp_service.ensure_ready()
+    pass
 
 
 @app.get("/health")
@@ -22,12 +23,36 @@ async def health():
 
 
 @app.post("/webhook/whatsapp")
-async def whatsapp_webhook(request: Request):
+async def whatsapp_webhook(
+    request: Request, service: WhatsAppService = Depends(get_whatsapp_service)
+):
+    """
+    Este endpoint ahora inyecta el WhatsAppService directamente.
+    FastAPI se encarga de construir el servicio con todas sus dependencias.
+    """
     payload = await request.json()
-    data = WhatsAppWebhook.from_raw(payload)
+    try:
+        data = WhatsAppWebhook.model_validate(payload)
 
-    first_msg = data.entry[0].changes[0].value.messages[0]
+        # Nos aseguramos de que hay un mensaje para procesar
+        if not (
+            data.entry
+            and data.entry[0].changes
+            and data.entry[0].changes[0].value.messages
+        ):
+            raise HTTPException(
+                status_code=400, detail="Estructura de webhook inválida o sin mensajes."
+            )
 
-    service: WhatsAppService = app.state.whatsapp_service
-    result = await service.handle_incoming_message(first_msg.model_dump())
-    return JSONResponse(result)
+        first_msg: WhatsAppMessage = data.entry[0].changes[0].value.messages[0]
+
+        result = await service.handle_incoming_message(first_msg)
+        return JSONResponse(result)
+
+    except Exception as e:
+        logging.getLogger("app.main").error(
+            f"Error procesando el webhook: {e}", exc_info=True
+        )
+        raise HTTPException(
+            status_code=422, detail=f"Error al procesar el payload: {e}"
+        )

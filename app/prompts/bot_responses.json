@@ -1,0 +1,4 @@
+{
+  "error_timeout_user": "En este momento estoy procesando muchas solicitudes y tardé más de lo esperado. ¿Podrías intentar tu consulta nuevamente?",
+  "error_after_retries_user": "He intentado procesar tu solicitud varias veces sin éxito debido a una demora. Por favor, inténtalo de nuevo en unos minutos. Mi equipo ya está revisando el problema."
+}
