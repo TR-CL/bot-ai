@@ -5,7 +5,7 @@ import httpx
 from ..config import settings
 
 # La especificación ahora está lógicamente junto a su clase.
-_GOOGLE_SEARCH_TOOL_SPEC = {
+GOOGLE_SEARCH_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "search_google_for_oem",
@@ -30,10 +30,6 @@ class GoogleSearchTool:
         self.search_engine_id = search_engine_id
         self.base_url = "https://www.googleapis.com/customsearch/v1"
         self.log = logging.getLogger("app.tools.google")
-
-    def get_spec(self) -> Dict[str, Any]:
-        """Devuelve la especificación de la herramienta para el LLM."""
-        return _GOOGLE_SEARCH_TOOL_SPEC
 
     async def search(self, vin: str, num_results: int = 5) -> List[Dict[str, str]]:
         """Realiza la búsqueda y devuelve una lista simplificada de resultados."""

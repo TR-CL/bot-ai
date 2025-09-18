@@ -1,0 +1,64 @@
+{
+  "$and": [
+    {
+      "$or": [
+        {
+          "description": {
+            "$regex": "(correa\\s*(de)?\\s*distribuci[óo]n|correa\\s*dentada|timing\\s*belt)",
+            "$options": "i"
+          }
+        },
+        {
+          "features": {
+            "$regex": "(correa\\s*(de)?\\s*distribuci[óo]n|correa\\s*dentada|timing\\s*belt)",
+            "$options": "i"
+          }
+        },
+        {
+          "old_title": {
+            "$regex": "(correa\\s*(de)?\\s*distribuci[óo]n|correa\\s*dentada|timing\\s*belt)",
+            "$options": "i"
+          }
+        },
+        {
+          "extras": {
+            "$elemMatch": {
+              "$regex": "(correa\\s*(de)?\\s*distribuci[óo]n|correa\\s*dentada|timing\\s*belt)",
+              "$options": "i"
+            }
+          }
+        }
+      ]
+    },
+    {
+      "models": {
+        "$elemMatch": {
+          "brand": {
+            "$regex": "^Hyundai$",
+            "$options": "i"
+          },
+          "$and": [
+            {
+              "model": {
+                "$regex": "Elantra",
+                "$options": "i"
+              }
+            },
+            {
+              "model": {
+                "$regex": "G4GC",
+                "$options": "i"
+              }
+            }
+          ],
+          "range.start": {
+            "$lte": 2007
+          },
+          "range.end": {
+            "$gte": 2007
+          }
+        }
+      }
+    }
+  ]
+}

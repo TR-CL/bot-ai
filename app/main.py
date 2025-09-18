@@ -6,10 +6,14 @@ from .schemas.whatsapp import WhatsAppWebhook, WhatsAppMessage
 from .services.whatsapp_service import WhatsAppService
 from .logging_config import setup_logging
 from .dependencies import get_whatsapp_service
+from .middleware import CorrelationIdMiddleware  # Importamos el middleware
 
 setup_logging()
+log = logging.getLogger("app.main")  # Logger para el main
 
 app = FastAPI(title="WhatsApp Bot (Local MVP)")
+
+app.add_middleware(CorrelationIdMiddleware)
 
 
 @app.on_event("startup")
@@ -26,20 +30,18 @@ async def health():
 async def whatsapp_webhook(
     request: Request, service: WhatsAppService = Depends(get_whatsapp_service)
 ):
-    """
-    Este endpoint ahora inyecta el WhatsAppService directamente.
-    FastAPI se encarga de construir el servicio con todas sus dependencias.
-    """
     payload = await request.json()
+    log.info({"event": "webhook.received", "payload": payload})
+
     try:
         data = WhatsAppWebhook.model_validate(payload)
 
-        # Nos aseguramos de que hay un mensaje para procesar
         if not (
             data.entry
             and data.entry[0].changes
             and data.entry[0].changes[0].value.messages
         ):
+            log.warning({"event": "webhook.invalid_structure", "payload": payload})
             raise HTTPException(
                 status_code=400, detail="Estructura de webhook inválida o sin mensajes."
             )
@@ -50,9 +52,7 @@ async def whatsapp_webhook(
         return JSONResponse(result)
 
     except Exception as e:
-        logging.getLogger("app.main").error(
-            f"Error procesando el webhook: {e}", exc_info=True
-        )
+        log.error(f"Error procesando el webhook: {e}", exc_info=True)
         raise HTTPException(
             status_code=422, detail=f"Error al procesar el payload: {e}"
         )

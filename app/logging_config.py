@@ -1,8 +1,19 @@
 import logging
 from logging.config import dictConfig
 from .config import settings
+from .context import correlation_id_var, session_id_var
 
-LOG_FORMAT = "%(asctime)s | %(levelname)s | %(name)s | %(message)s"
+
+# Creamos un filtro personalizado para inyectar nuestros IDs de contexto.
+class ContextFilter(logging.Filter):
+    def filter(self, record):
+        record.correlation_id = correlation_id_var.get()
+        record.session_id = session_id_var.get()
+        return True
+
+
+# Actualizamos el formato para incluir los nuevos campos.
+LOG_FORMAT = "%(asctime)s | %(levelname)s | [%(correlation_id)s] [%(session_id)s] | %(name)s | %(message)s"
 
 
 def get_logging_config() -> dict:
@@ -15,23 +26,27 @@ def get_logging_config() -> dict:
             "class": "logging.StreamHandler",
             "formatter": "default",
             "level": "DEBUG",
+            "filters": ["context_filter"],  # Aplicamos el filtro al handler
         },
         "file": {
             "class": "logging.handlers.RotatingFileHandler",
             "formatter": "default",
             "filename": settings.log_file_path,
-            "maxBytes": 1024 * 1024 * 5,  # 5 MB por archivo
-            "backupCount": 5,  # Mantiene 5 archivos de respaldo
-            "level": "INFO",  # En archivo, guardamos desde nivel INFO
+            "maxBytes": 1024 * 1024 * 5,  # 5 MB
+            "backupCount": 5,
+            "level": "INFO",
+            "filters": ["context_filter"],  # Y aquí también
         },
     }
 
-    # Seleccionamos el handler a usar basado en la variable de entorno
     active_handler = "file" if settings.stage == "dev" else "console"
 
     return {
         "version": 1,
         "disable_existing_loggers": False,
+        "filters": {  # Definimos nuestro filtro
+            "context_filter": {"()": ContextFilter}
+        },
         "formatters": {
             "default": {"format": LOG_FORMAT},
         },
@@ -68,6 +83,7 @@ def setup_logging():
     config = get_logging_config()
     dictConfig(config)
 
+    # El resto de la configuración de uvicorn permanece igual
     if settings.stage == "dev":
         logging.getLogger("uvicorn").setLevel(logging.WARNING)
         logging.getLogger("uvicorn.error").setLevel(logging.WARNING)

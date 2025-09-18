@@ -1,6 +1,6 @@
 import inspect
 from typing import Any, Dict, List, Optional
-from pymongo import DESCENDING
+from pymongo import DESCENDING, TEXT
 from motor.motor_asyncio import AsyncIOMotorDatabase
 import logging
 
@@ -48,25 +48,61 @@ OEM_SEARCH_TOOL_SPEC = {
 
 
 class PartsTool:
+    """
+    Herramienta optimizada para buscar repuestos en la base de datos,
+    utilizando las mejores prácticas de MongoDB para un rendimiento de producción.
+    """
+
     def __init__(self, db: AsyncIOMotorDatabase):
         self.col = db["products"]
         self.log = logging.getLogger("app.tools.parts")
 
     async def ensure_indexes(self):
-        await self.col.create_index("oem", unique=False)
-        await self.col.create_index("models.brand", unique=False)
-        await self.col.create_index("models.model", unique=False)
-        await self.col.create_index("models.range.start", unique=False)
-        await self.col.create_index("models.range.end", unique=False)
+        """
+        Asegura la existencia de índices optimizados para producción, basándose en el schema.
+        - `TEXT` index: Para búsquedas de texto libre en campos relevantes.
+        - `Compound` index: Para acelerar el filtrado por vehículo.
+        """
+        self.log.info("Asegurando índices de producción en la colección 'products'...")
+        # Índice de texto enriquecido basado en el schema
+        await self.col.create_index(
+            [
+                ("description", TEXT),
+                ("features", TEXT),
+                ("extras", TEXT),
+                ("old_title", TEXT),
+                ("oem", TEXT),
+                ("oem_references", TEXT),
+            ],
+            name="text_search_idx",
+            default_language="spanish",
+        )
+        await self.col.create_index(
+            [
+                ("models.brand", 1),
+                ("models.model", 1),
+                ("models.range.start", 1),
+                ("models.range.end", 1),
+            ],
+            name="vehicle_compound_idx",
+        )
+        self.log.info("Índices de producción asegurados.")
 
     @staticmethod
     def _mk_regex(val: Optional[str]) -> Optional[Dict[str, Any]]:
         return {"$regex": val, "$options": "i"} if val else None
 
     async def _by_oem(self, oem: str, limit: int) -> List[Dict[str, Any]]:
+        """Búsqueda por OEM mejorada: busca en el campo principal y en las referencias."""
         limit = int(limit or 8)
-        q = {"oem": {"$regex": f"^{oem}$", "$options": "i"}}
-        self.log.debug({"event": "parts.by_oem", "oem": oem, "limit": limit})
+        # Busca una coincidencia exacta en el campo 'oem' O en el array 'oem_references'
+        q = {
+            "$or": [
+                {"oem": {"$regex": f"^{oem}$", "$options": "i"}},
+                {"oem_references": {"$regex": f"^{oem}$", "$options": "i"}},
+            ]
+        }
+        self.log.debug({"event": "parts.by_oem", "query": q, "limit": limit})
         cur = self.col.find(q).limit(limit)
         return [d async for d in cur]
 
@@ -83,34 +119,37 @@ class PartsTool:
         and_terms: List[Dict[str, Any]] = []
 
         if part_description:
-            and_terms.append({"description": self._mk_regex(part_description)})
+            and_terms.append({"$text": {"$search": part_description}})
+
+        elem_match_filters: Dict[str, Any] = {}
         if vehicle_brand:
-            and_terms.append({"models.brand": self._mk_regex(vehicle_brand)})
+            elem_match_filters["brand"] = self._mk_regex(vehicle_brand)
 
-        model_filters: List[Dict[str, Any]] = []
+        model_and_engine_filters = []
         if vehicle_model:
-            model_filters.append({"models.model": self._mk_regex(vehicle_model)})
-
+            model_and_engine_filters.append({"model": self._mk_regex(vehicle_model)})
         if engine:
             self.log.info(f"Añadiendo filtro por motor: {engine}")
-            model_filters.append({"models.model": self._mk_regex(engine)})
+            model_and_engine_filters.append({"model": self._mk_regex(engine)})
+
+        if model_and_engine_filters:
+            elem_match_filters["$and"] = model_and_engine_filters
 
         if vehicle_year is not None:
-            model_filters.append({"models.range.start": {"$lte": vehicle_year}})
-            model_filters.append(
-                {
-                    "$or": [
-                        {"models.range.end": {"$gte": vehicle_year}},
-                        {"models.range.end": None},
-                    ]
-                }
-            )
-        if model_filters:
-            and_terms.extend(model_filters)
+            elem_match_filters["range.start"] = {"$lte": vehicle_year}
+            elem_match_filters["$or"] = [
+                {"range.end": {"$gte": vehicle_year}},
+                {"range.end": None},
+            ]
+
+        if elem_match_filters:
+            and_terms.append({"models": {"$elemMatch": elem_match_filters}})
 
         q = {"$and": and_terms} if and_terms else {}
+        self.log.info({"event": "parts.by_semantics.query", "query": q})
         if not q:
             return []
+
         cur = self.col.find(q).sort("stocks.available", DESCENDING).limit(limit)
         return [d async for d in cur]
 
@@ -136,18 +175,21 @@ class PartsTool:
                 "engine": engine,
                 "oem": oem,
                 "limit": limit,
-                "engine": engine,
             }
         )
 
         if oem and isinstance(oem, str) and oem.lower() != "nan":
             found = await self._by_oem(oem.strip(), limit)
             if found:
+                self.log.info(
+                    {"event": "search_intelligent.found_by_oem", "count": len(found)}
+                )
                 return found
 
         results = await self._by_semantics(
             part_description, vehicle_brand, vehicle_model, vehicle_year, engine, limit
         )
+
         self.log.info(
             {"event": "search_intelligent.found_by_semantics", "count": len(results)}
         )
