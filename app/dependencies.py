@@ -1,18 +1,27 @@
 from functools import lru_cache
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from fastapi import Depends
+import json
+
+from app.agent.registry import ToolRegistry
 
 from .config import settings
 from .llm.ollama_client import OllamaClient
 from .repositories.message_repo import MessageRepository
 from .repositories.idempotency_repo import IdempotencyRepository
-from .tools.parts_tools import PartsTool
-from .tools.google_search_tool import GoogleSearchTool
-from .tools.odoo_tool import OdooTool
-from .services.whatsapp_service import WhatsAppService
 
-# Use lru_cache to ensure these functions are called only once,
-# creating singleton-like instances for the application lifecycle.
+# Herramientas
+from .tools.parts_tools import PartsTool, DETAILS_SEARCH_TOOL_SPEC, OEM_SEARCH_TOOL_SPEC
+from .tools.google_search_tool import GOOGLE_SEARCH_TOOL_SPEC, GoogleSearchTool
+from .tools.odoo_tool import ODOO_LEAD_TOOL_SPEC, OdooTool
+
+# Arquitectura del Agente
+from .agent.planner import PlannerService
+from .agent.executor import ToolExecutor
+from .agent.orchestrator import AgentOrchestrator
+
+# Servicios
+from .services.whatsapp_service import WhatsAppService
 
 
 @lru_cache(maxsize=1)
@@ -66,26 +75,70 @@ def get_odoo_tool() -> OdooTool:
     return OdooTool()
 
 
+# --- Componentes de la Arquitectura del Agente ---
+
+
+@lru_cache(maxsize=1)
+def get_tool_specs() -> list:
+    """Provee la lista de especificaciones JSON de las herramientas."""
+    return [
+        DETAILS_SEARCH_TOOL_SPEC,
+        OEM_SEARCH_TOOL_SPEC,
+        GOOGLE_SEARCH_TOOL_SPEC,
+        ODOO_LEAD_TOOL_SPEC,
+    ]
+
+
+def get_planner_service(
+    llm_client: OllamaClient = Depends(get_llm_client),
+) -> PlannerService:
+    return PlannerService(llm_client=llm_client)
+
+
+def get_tool_registry(
+    parts_tool: PartsTool = Depends(get_parts_tool),
+    google_tool: GoogleSearchTool = Depends(get_google_search_tool),
+    odoo_tool: OdooTool = Depends(get_odoo_tool),
+) -> ToolRegistry:
+    """
+    Construye y devuelve el registro central de herramientas.
+    Este es el único lugar que necesita saber sobre las implementaciones específicas.
+    """
+    return {
+        "search_parts_by_details": parts_tool.dispatch,
+        "search_parts_by_oem": parts_tool.dispatch,
+        "search_google_for_oem": google_tool.dispatch,
+        "create_odoo_lead": odoo_tool.dispatch,
+    }
+
+
+def get_tool_executor(
+    registry: ToolRegistry = Depends(get_tool_registry),
+) -> ToolExecutor:
+    return ToolExecutor(registry=registry)
+
+
+def get_agent_orchestrator(
+    planner: PlannerService = Depends(get_planner_service),
+    executor: ToolExecutor = Depends(get_tool_executor),
+    tool_specs: list = Depends(get_tool_specs),
+) -> AgentOrchestrator:
+    return AgentOrchestrator(planner=planner, executor=executor, tools_specs=tool_specs)
+
+
 # --- Main Service ---
 
 
 def get_whatsapp_service(
     msg_repo: MessageRepository = Depends(get_message_repo),
     idempotency_repo: IdempotencyRepository = Depends(get_idempotency_repo),
-    parts_tool: PartsTool = Depends(get_parts_tool),
-    google_tool: GoogleSearchTool = Depends(get_google_search_tool),
-    odoo_tool: OdooTool = Depends(get_odoo_tool),
-    llm_client: OllamaClient = Depends(get_llm_client),
+    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
 ) -> WhatsAppService:
     """
-    This is the core dependency provider. It constructs the WhatsAppService
-    by injecting all its required dependencies, which are themselves resolved by FastAPI.
+    Construye el WhatsAppService con su única dependencia principal ahora: el orquestador.
     """
     return WhatsAppService(
         msg_repo=msg_repo,
         idempotency_repo=idempotency_repo,
-        parts_tool=parts_tool,
-        google_search_tool=google_tool,
-        odoo_tool=odoo_tool,
-        llm=llm_client,
+        orchestrator=orchestrator,
     )

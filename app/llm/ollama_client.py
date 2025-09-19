@@ -67,6 +67,47 @@ class OllamaClient(LLMClient):
             )
             raise
 
+    async def generate_json(self, messages: List[Dict[str, Any]]) -> str:
+        """
+        Llama al LLM en modo JSON para forzar una salida JSON válida.
+        Esta es la función que usa el Planner para obtener un plan estructurado.
+        """
+        self.log.info({"event": "llm.generate_json.start"})
+
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "format": "json",  # La clave para forzar la salida JSON en Ollama
+            "stream": False,
+        }
+
+        try:
+            async with self._sem:
+                resp = await self._http.post(f"{self.host}/api/chat", json=payload)
+            resp.raise_for_status()
+
+            data = resp.json()
+            json_string = data.get("message", {}).get("content", "{}")
+            self.log.info({"event": "llm.generate_json.success"})
+            return json_string
+
+        except httpx.HTTPError as e:
+            status_code = getattr(e, "response", None) and getattr(
+                e.response, "status_code", None
+            )
+            self.log.error(
+                {
+                    "event": "llm.generate_json.http_error",
+                    "error_type": type(e).__name__,
+                    "detail": str(e),
+                    "status_code": status_code,
+                }
+            )
+            return "{}"  # Devuelve un JSON vacío en caso de error para evitar que el sistema falle.
+        except Exception:
+            self.log.exception({"event": "llm.generate_json.unexpected_error"})
+            return "{}"
+
     @staticmethod
     def _extract_json_candidates_from_text(text: str) -> List[Any]:
         """Extrae todos los posibles bloques JSON de una cadena de texto."""
@@ -78,6 +119,7 @@ class OllamaClient(LLMClient):
                 candidates.append(json.loads(match.group(1)))
             except json.JSONDecodeError:
                 continue
+        # Prioridad 2: Cualquier objeto JSON suelto {...}
         if not candidates:
             json_object_pattern = r"\{[\s\S]*?\}"
             for match in re.finditer(json_object_pattern, text):
@@ -87,53 +129,17 @@ class OllamaClient(LLMClient):
                     continue
         return candidates
 
-    async def extract_data_from_text(
-        self, user_text: str, system_prompt: str
-    ) -> Dict[str, Any]:
-        """
-        Llama al LLM con un prompt específico para forzar la extracción de datos a JSON.
-        """
-        messages = [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_text},
-        ]
-
-        try:
-            resp = await self._chat(messages)
-            content = (resp.get("message") or {}).get("content", "")
-
-            if content:
-                json_candidates = self._extract_json_candidates_from_text(content)
-                if json_candidates and isinstance(json_candidates[0], dict):
-                    self.log.info(
-                        {
-                            "event": "extract_data_from_text.success",
-                            "result": json.dumps(json_candidates[0]),
-                        }
-                    )
-                    return json_candidates[0]
-
-            self.log.warning(
-                {"event": "extract_data_from_text.failed", "response_content": content}
-            )
-            return {}
-
-        except Exception as e:
-            self.log.error(
-                {"event": "extract_data_from_text.error", "error": str(e)},
-                exc_info=True,
-            )
-            return {}
-
     def _extract_tool_calls_from_response(
         self, resp: Dict[str, Any]
     ) -> List[Dict[str, Any]]:
         """Extrae las llamadas a herramientas, ya sea de la estructura nativa o del texto."""
+        # Intento 1: Extraer de la estructura nativa `message.tool_calls`
         native_calls = (resp.get("message") or {}).get("tool_calls")
         if isinstance(native_calls, list) and native_calls:
             self.log.info("Tool calls extracted from native structure.")
             return native_calls
 
+        # Intento 2: Extraer de `message.content` (modo fallback)
         content = (resp.get("message") or {}).get("content", "")
         if content:
             json_candidates = self._extract_json_candidates_from_text(content)
@@ -169,46 +175,24 @@ class OllamaClient(LLMClient):
         return clean
 
     async def _execute_tool_calls(
-        self,
-        tool_calls: List[Dict[str, Any]],
-        tool_executor,
-        messages: List[Dict[str, Any]],  # Pasamos el historial para contexto
+        self, tool_calls: List[Dict[str, Any]], tool_executor
     ) -> List[Dict[str, Any]]:
-        """Ejecuta una lista de llamadas a herramientas en paralelo, con autocorrección."""
+        """Ejecuta una lista de llamadas a herramientas en paralelo."""
 
         async def _process_call(call: Dict[str, Any]) -> Dict[str, Any]:
             fn_data = call.get("function", {})
             name = fn_data.get("name")
             arguments = fn_data.get("arguments", {})
 
+            # Adaptador para el formato no-nativo { "name": "...", "parameters": {...} }
             if not name:
                 name = call.get("name")
                 arguments = call.get("parameters", call.get("arguments", {}))
 
             if not name:
-                return {}
+                return {}  # Ignorar llamada malformada
 
             clean_args = self._sanitize_tool_args(arguments)
-
-            # --- RED DE SEGURIDAD ---
-            # Si el LLM olvidó la descripción de la pieza, la inyectamos desde el último mensaje del usuario.
-            if name == "search_parts_by_details" and not clean_args.get(
-                "part_description"
-            ):
-                last_user_message = next(
-                    (m["content"] for m in reversed(messages) if m["role"] == "user"),
-                    None,
-                )
-                if last_user_message:
-                    self.log.warning(
-                        {
-                            "event": "tool_call.patch",
-                            "reason": "Missing part_description from LLM, injecting from last user message.",
-                            "injected_value": last_user_message,
-                        }
-                    )
-                    clean_args["part_description"] = last_user_message
-
             result = await tool_executor(name, clean_args)
 
             if name in self._SLIMMABLE_TOOLS:
@@ -252,11 +236,12 @@ class OllamaClient(LLMClient):
         """
         Orquesta el ciclo completo de chat con herramientas:
         1. Llama al LLM.
-        2. Extrae y ejecuta las herramientas, aplicando la red de seguridad.
+        2. Extrae y ejecuta las herramientas.
         3. Llama al LLM de nuevo con los resultados para obtener la respuesta final.
         """
         debug_steps: List[Dict[str, Any]] = []
 
+        # --- Primer turno: LLM decide qué herramientas usar ---
         resp1 = await self._chat(messages, tools)
         debug_steps.append({"stage": "model_turn_1", "raw_response": resp1})
 
@@ -265,11 +250,11 @@ class OllamaClient(LLMClient):
             final_content = (resp1.get("message") or {}).get("content", "")
             return final_content, debug_steps
 
-        tool_results = await self._execute_tool_calls(
-            tool_calls, tool_executor, messages
-        )
+        # --- Ejecución de Herramientas ---
+        tool_results = await self._execute_tool_calls(tool_calls, tool_executor)
         debug_steps.append({"stage": "tool_execution", "results": tool_results})
 
+        # --- Segundo turno: LLM genera la respuesta final ---
         messages_with_results = self._append_tool_results_to_messages(
             messages + [resp1["message"]], tool_results
         )

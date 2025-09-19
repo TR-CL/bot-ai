@@ -1,0 +1,312 @@
+{
+  "_id": "37b3672a-5a67-4d5b-9696-59004e72bdb6",
+  "product_id": "SMH2D500I",
+  "brand": "L.P.R.",
+  "cost": 24056,
+  "country": "ITALIA",
+  "provider": "noriega",
+  "suppliers_code": [
+    "SMH2D500I"
+  ],
+  "description": "Bomba Embrague",
+  "oem": "41610-2D500",
+  "features": "5/8 PULG ALUMINIO",
+  "pictures": [
+    "https://repuestos-todo.s3.amazonaws.com/SMH2D500I/1.png"
+  ],
+  "relations": [],
+  "models": [
+    {
+      "brand": "HYUNDAI",
+      "model": "COUPE 2000 G4GC DOHC",
+      "range": {
+        "start": 2007,
+        "end": 2009
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 1600 G4ED DOHC",
+      "range": {
+        "start": 2001,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 2000 G4GC DOHC MPI",
+      "range": {
+        "start": 2005,
+        "end": null
+      }
+    }
+  ],
+  "extras": [
+    "5/8 PULG ALUMINIO",
+    "",
+    "",
+    ""
+  ],
+  "extra_features": {},
+  "multiples": 0,
+  "pictures_ids": [
+    {
+      "id": "608819-MLC77512155289_072024"
+    }
+  ],
+  "mercadolibre": {
+    "pictures_ids": [
+      {
+        "id": "608819-MLC77512155289_072024"
+      }
+    ],
+    "category_id": "MLC161597",
+    "sync_date": "2025-06-15"
+  },
+  "odoo": {
+    "id": 7696,
+    "synced_at": 1756317474.394635
+  },
+  "created_at": {
+    "$date": "2025-06-12T22:17:56.593Z"
+  },
+  "updated_at": {
+    "$date": "2025-06-12T22:17:56.593Z"
+  },
+  "old_title": "Bomba Embrague",
+  "process_status": {
+    "replace_title": true,
+    "published": true,
+    "updated_attributes": true,
+    "stock_sync_date": {
+      "$date": "2025-09-14T06:44:55.204Z"
+    }
+  },
+  "stocks": {
+    "available": true,
+    "exists": true,
+    "price": 18050,
+    "processed": true
+  }
+}
+
+---- OTRO PRODUCTO ----
+
+{
+  "_id": "fe0ce98c-80bd-4396-9630-d9f173b3162b",
+  "product_id": "280623",
+  "brand": "ONNURI",
+  "cost": 20656,
+  "country": "KOREA",
+  "provider": "noriega",
+  "suppliers_code": [
+    "280623"
+  ],
+  "description": "Bomba De Agua",
+  "oem": "25100-23001",
+  "features": "GWHY-35A 25100-23530 SONATA EF 16V",
+  "pictures": [
+    "https://repuestos-todo.s3.amazonaws.com/280623/1.jpg"
+  ],
+  "relations": [
+    "283538"
+  ],
+  "models": [
+    {
+      "brand": "HYUNDAI",
+      "model": "AVANTE 1500 G4FK DOHC",
+      "range": {
+        "start": 1995,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "AVANTE 1800 G4GM DOHC BETA",
+      "range": {
+        "start": 1996,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "COUPE 2000 G4GC DOHC",
+      "range": {
+        "start": 2007,
+        "end": null
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "COUPE 2000 G4GF DOHC",
+      "range": {
+        "start": 1996,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 1600 G4GR DOHC",
+      "range": {
+        "start": 1996,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 1800 G4GB DOHC",
+      "range": {
+        "start": 2001,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 1800 G4GM DOHC",
+      "range": {
+        "start": 1996,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 2000 G4GC DOHC MPI",
+      "range": {
+        "start": 2007,
+        "end": 2010
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "ELANTRA 2000 G4GF DOHC",
+      "range": {
+        "start": 2001,
+        "end": 2004
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "MATRIX 1800 G4GB GASOLINA",
+      "range": {
+        "start": 2001,
+        "end": 2005
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "SONATA 2000 L4GC EF DOHC GAS",
+      "range": {
+        "start": 1999,
+        "end": 2004
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "TIBURON 1800 G4GM DOHC 16V",
+      "range": {
+        "start": 1996,
+        "end": 2000
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "TIBURON 2000 G4GF DOHC 16VAL",
+      "range": {
+        "start": 1996,
+        "end": 2001
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "TRAJET 2000 G4GC DOHC CVVT",
+      "range": {
+        "start": 2004,
+        "end": 2008
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "TUCSON 2000 G4GC DOHC CVVT",
+      "range": {
+        "start": 2004,
+        "end": 2010
+      }
+    },
+    {
+      "brand": "HYUNDAI",
+      "model": "TUSCANI 2000 G4GC DOHC MPI",
+      "range": {
+        "start": 2004,
+        "end": null
+      }
+    },
+    {
+      "brand": "KIA",
+      "model": "CARENS 2000 G4GC DOHC 16V",
+      "range": {
+        "start": 2005,
+        "end": 2007
+      }
+    },
+    {
+      "brand": "KIA",
+      "model": "SPORTAGE NEW 2000 G4GC DOHC",
+      "range": {
+        "start": 2010,
+        "end": null
+      }
+    },
+    {
+      "brand": "KIA",
+      "model": "SPORTAGE PRO 2000 G4GC DOHC",
+      "range": {
+        "start": 2005,
+        "end": 2009
+      }
+    }
+  ],
+  "extras": [
+    "GWHY-35A 25100-23530 SONATA EF 16V",
+    "25100-23511",
+    "",
+    ""
+  ],
+  "extra_features": {},
+  "multiples": 0,
+  "pictures_ids": [
+    {
+      "id": "906490-MLC80455593252_112024"
+    }
+  ],
+  "mercadolibre": {
+    "pictures_ids": [
+      {
+        "id": "906490-MLC80455593252_112024"
+      }
+    ],
+    "category_id": "MLC161655",
+    "sync_date": "2025-06-15"
+  },
+  "odoo": {},
+  "created_at": {
+    "$date": "2025-06-12T22:17:41.127Z"
+  },
+  "updated_at": {
+    "$date": "2025-06-12T22:17:41.127Z"
+  },
+  "old_title": "Bomba De Agua",
+  "process_status": {
+    "replace_title": true,
+    "published": true,
+    "updated_attributes": true,
+    "stock_sync_date": {
+      "$date": "2025-09-13T23:44:01.927Z"
+    }
+  },
+  "stocks": {
+    "available": true,
+    "exists": true,
+    "price": 20656,
+    "processed": true
+  }
+}

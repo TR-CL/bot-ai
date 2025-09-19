@@ -5,7 +5,7 @@ from ..services.odoo_service import OdooService
 log = logging.getLogger("app.tools.odoo")
 
 # La especificación ahora está lógicamente junto a su clase.
-_ODOO_LEAD_TOOL_SPEC = {
+ODOO_LEAD_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "create_odoo_lead",
@@ -35,10 +35,6 @@ _ODOO_LEAD_TOOL_SPEC = {
 class OdooTool:
     def __init__(self):
         self.service = OdooService()
-
-    def get_spec(self) -> Dict[str, Any]:
-        """Devuelve la especificación de la herramienta para el LLM."""
-        return _ODOO_LEAD_TOOL_SPEC
 
     async def create_lead(
         self, customer_query: str, customer_phone: str, chat_summary: str

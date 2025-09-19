@@ -41,6 +41,17 @@ def get_data_extraction_prompt() -> str:
     return _read_file("data_extraction.md", "Extrae datos a un JSON.")
 
 
+def get_planner_prompt() -> str:
+    """
+    Loads the system prompt for the Planner agent. This prompt instructs
+    the LLM to decide the next action and return a structured JSON plan.
+    """
+    return _read_file(
+        "planner_system.md",
+        "Tu tarea es planificar la siguiente acción devolviendo un JSON.",
+    )
+
+
 def get_bot_responses() -> dict:
     """Loads structured bot responses from a JSON file."""
     return _read_json_file("bot_responses.json", {})

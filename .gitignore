@@ -1,2 +1,5 @@
 .env
 .venv
+
+app.log
+proyecto_completo.txt

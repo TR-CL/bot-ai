@@ -1,24 +1,26 @@
 import logging
 from typing import Any, Dict, List, Optional
-
 import httpx
-from ..config import settings
 
-# La especificación ahora está lógicamente junto a su clase.
+
 GOOGLE_SEARCH_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "search_google_for_oem",
-        "description": "Decodifica un Número de Chasis (VIN) proporcionado por el cliente para obtener datos del vehículo. Úsalo EXCLUSIVAMENTE cuando el mensaje del cliente contenga un VIN de 17 caracteres.",
+        "description": "Decodifica un Número de Chasis (VIN) para obtener datos del vehículo y buscar la pieza solicitada. Úsalo EXCLUSIVAMENTE cuando el mensaje del cliente contenga un VIN de 17 caracteres.",
         "parameters": {
             "type": "object",
             "properties": {
                 "vin": {
                     "type": "string",
-                    "description": "El Número de Identificación Vehicular (VIN) de 17 caracteres extraído del mensaje del cliente.",
+                    "description": "El Número de Identificación Vehicular (VIN) de 17 caracteres.",
+                },
+                "part_description": {
+                    "type": "string",
+                    "description": "La descripción de la pieza que busca el cliente (ej: 'bomba de agua', 'filtro de aire').",
                 },
             },
-            "required": ["vin"],
+            "required": ["vin", "part_description"],
         },
     },
 }
@@ -31,17 +33,31 @@ class GoogleSearchTool:
         self.base_url = "https://www.googleapis.com/customsearch/v1"
         self.log = logging.getLogger("app.tools.google")
 
-    async def search(self, vin: str, num_results: int = 5) -> List[Dict[str, str]]:
+    async def search(
+        self, vin: str, part_description: str, num_results: int = 5
+    ) -> List[Dict[str, str]]:
         """Realiza la búsqueda y devuelve una lista simplificada de resultados."""
-        if not vin or not vin.strip() or len(vin) != 17:
-            self.log.warning(f"Se intentó buscar con un VIN inválido: '{vin}'.")
-            return [{"error": "El VIN proporcionado es inválido."}]
+        if not all(
+            [
+                vin,
+                vin.strip(),
+                len(vin) == 17,
+                part_description,
+                part_description.strip(),
+            ]
+        ):
+            msg = f"Se intentó buscar con VIN ('{vin}') o descripción de pieza ('{part_description}') inválidos."
+            self.log.warning(msg)
+            return [{"error": msg}]
 
         if not self.api_key or not self.search_engine_id:
             self.log.warning("Google Search API Key o CX no configurados.")
             return [{"error": "Google Search no está configurado."}]
 
-        query = f"datos del vehículo para el VIN {vin}"
+        query = f"datos y OEM para {part_description} del vehículo con VIN {vin}"
+
+        self.log.info({"event": "google_search.query", "query": query})
+
         params = {
             "key": self.api_key,
             "cx": self.search_engine_id,
@@ -63,9 +79,16 @@ class GoogleSearchTool:
                 }
                 for item in results
             ]
+
+            # --- LOG MEJORADO: Muestra los resultados completos ---
             self.log.info(
-                f"Google search for '{query}' devolvió {len(simplified_results)} resultados."
+                {
+                    "event": "google_search.results",
+                    "count": len(simplified_results),
+                    "results_data": simplified_results,
+                }
             )
+
             return simplified_results
         except httpx.HTTPStatusError as e:
             self.log.error(f"Error API Google Search: {e.response.text}")
@@ -73,7 +96,7 @@ class GoogleSearchTool:
                 {"error": f"Error en la API de Google Search: {e.response.status_code}"}
             ]
         except Exception as e:
-            self.log.error(f"Error inesperado en Google Search: {e}")
+            self.log.error(f"Error inesperado en Google Search: {e}", exc_info=True)
             return [{"error": "Error inesperado durante la búsqueda en Google."}]
 
     async def dispatch(self, name: str, arguments: Dict[str, Any]):

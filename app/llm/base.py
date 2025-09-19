@@ -17,12 +17,18 @@ class LLMClient(ABC):
         """
         pass
 
+    # @abstractmethod
+    # async def extract_data_from_text(self, text: str, prompt: str) -> Dict[str, Any]:
+    #     """
+    #     Debe tomar un texto de usuario y un prompt, y forzar al LLM a devolver
+    #     un JSON estructurado con los datos extraídos.
+    #     """
+    #     pass
+
     @abstractmethod
-    async def extract_data_from_text(
-        self, user_text: str, system_prompt: str
-    ) -> Dict[str, Any]:
+    async def generate_json(self, messages: List[Dict[str, Any]]) -> str:
         """
-        Debe tomar un texto de usuario y un prompt, y forzar al LLM a devolver
-        un JSON estructurado con los datos extraídos.
+        Debe llamar al LLM con la instrucción de devolver únicamente un JSON válido
+        y devolver la cadena de texto JSON resultante.
         """
         pass
