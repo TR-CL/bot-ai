@@ -374,7 +374,6 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
 from functools import lru_cache
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from fastapi import Depends
-import json
 
 from app.agent.registry import ToolRegistry
 
@@ -395,6 +394,9 @@ from .agent.orchestrator import AgentOrchestrator
 
 # Servicios
 from .services.whatsapp_service import WhatsAppService
+from .services.data_extraction_service import (
+    DataExtractionService,
+)
 
 
 @lru_cache(maxsize=1)
@@ -502,10 +504,17 @@ def get_agent_orchestrator(
 # --- Main Service ---
 
 
+def get_data_extraction_service(
+    llm_client: OllamaClient = Depends(get_llm_client),
+) -> DataExtractionService:
+    return DataExtractionService(llm_client=llm_client)
+
+
 def get_whatsapp_service(
     msg_repo: MessageRepository = Depends(get_message_repo),
     idempotency_repo: IdempotencyRepository = Depends(get_idempotency_repo),
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    extraction_service: DataExtractionService = Depends(get_data_extraction_service),
 ) -> WhatsAppService:
     """
     Construye el WhatsAppService con su única dependencia principal ahora: el orquestador.
@@ -514,6 +523,7 @@ def get_whatsapp_service(
         msg_repo=msg_repo,
         idempotency_repo=idempotency_repo,
         orchestrator=orchestrator,
+        extraction_service=extraction_service,  # Pasamos el servicio de extracción
     )
 
 
@@ -756,31 +766,51 @@ class PartsTool:
             and_terms.append({"$text": {"$search": part_description}})
 
         elem_match_filters: Dict[str, Any] = {}
+
+        # --- CORRECCIÓN DE SCHEMA: APUNTAR A 'models.brand' ---
+        # Aunque el código anterior ya lo hacía implícitamente, lo dejamos explícito
+        # para mayor claridad y alineación con tu feedback.
         if vehicle_brand:
             elem_match_filters["brand"] = self._mk_regex(vehicle_brand)
 
-        model_and_engine_filters = []
-        if vehicle_model:
-            model_and_engine_filters.append({"model": self._mk_regex(vehicle_model)})
-        if engine:
-            self.log.info(f"Añadiendo filtro por motor: {engine}")
-            model_and_engine_filters.append({"model": self._mk_regex(engine)})
-
-        if model_and_engine_filters:
-            elem_match_filters["$and"] = model_and_engine_filters
+        # --- CORRECCIÓN DE LÓGICA: COMBINAR MODELO Y MOTOR ---
+        if vehicle_model and engine:
+            # Construye una regex que busque ambos términos en cualquier orden.
+            # (?=.*elantra) y (?=.*g4gc) son "positive lookaheads".
+            # Esto asegura que ambas palabras estén presentes en el campo "model".
+            combined_regex = f"(?=.*{vehicle_model.strip()})(?=.*{engine.strip()})"
+            self.log.info(
+                f"Búsqueda combinada por modelo y motor con regex: {combined_regex}"
+            )
+            elem_match_filters["model"] = self._mk_regex(combined_regex)
+        elif vehicle_model:
+            elem_match_filters["model"] = self._mk_regex(vehicle_model)
+        elif engine:
+            # Permite buscar solo por motor si el modelo no está presente
+            elem_match_filters["model"] = self._mk_regex(engine)
+        # --- FIN DE LAS CORRECCIONES ---
 
         if vehicle_year is not None:
-            elem_match_filters["range.start"] = {"$lte": vehicle_year}
-            elem_match_filters["$or"] = [
-                {"range.end": {"$gte": vehicle_year}},
-                {"range.end": None},
-            ]
+            # Asegurarse que el año sea un entero
+            try:
+                year_int = int(vehicle_year)
+                elem_match_filters["range.start"] = {"$lte": year_int}
+                elem_match_filters["$or"] = [
+                    {"range.end": {"$gte": year_int}},
+                    {"range.end": None},
+                ]
+            except (ValueError, TypeError):
+                self.log.warning(
+                    f"vehicle_year ('{vehicle_year}') no es un entero válido. Se ignora."
+                )
 
         if elem_match_filters:
             and_terms.append({"models": {"$elemMatch": elem_match_filters}})
 
         q = {"$and": and_terms} if and_terms else {}
-        self.log.info({"event": "parts.by_semantics.query", "query": q})
+        self.log.info(
+            {"event": "parts.by_semantics.query", "query": str(q)}
+        )  # Convertir a str para evitar errores de logging
         if not q:
             return []
 
@@ -1591,7 +1621,7 @@ from pydantic import ValidationError
 
 from app.llm.base import LLMClient
 from app.agent.state import AgentState, Plan
-from app.utils.prompt_loader import get_planner_prompt  # Crearemos este prompt
+from app.utils.prompt_loader import get_planner_prompt
 
 
 class PlannerService:
@@ -1604,40 +1634,51 @@ class PlannerService:
     ) -> Plan:
         """
         Llama al LLM para obtener la siguiente acción planificada.
-        Valida la respuesta del LLM contra el schema de Plan.
+        Ahora, el prompt se alimenta con los datos ya extraídos.
         """
-        prompt = get_planner_prompt()
-        self.log.info(
-            {
-                "event": "planner.get_next_plan.prompt",
-                "state": state.model_dump(),
-                "tools_specs": tools_specs,
-            }
+        prompt_template = get_planner_prompt()
+
+        # Creamos un contexto limpio para el Planner con los datos ya estructurados.
+        context_for_planner = {
+            "user_query": state.user_query,
+            "extracted_data": state.extracted_data,
+            "observations": state.observations,
+        }
+        context_str = json.dumps(context_for_planner, indent=2, ensure_ascii=False)
+
+        prompt = prompt_template.format(
+            tools_json=json.dumps(tools_specs, indent=2), current_state_json=context_str
         )
 
-        # Construye el contexto para el LLM
         messages = [
-            {
-                "role": "system",
-                "content": prompt.format(tools_json=json.dumps(tools_specs, indent=2)),
-            },
+            {"role": "system", "content": prompt},
             {
                 "role": "user",
-                "content": f"La consulta original del usuario es: '{state.user_query}'",
+                "content": "Basado en el estado actual, genera el siguiente plan de acción en formato JSON.",
             },
         ]
 
-        # Añade observaciones de pasos anteriores para que el LLM pueda corregir su curso
-        for obs in state.observations:
-            messages.append({"role": "user", "content": obs})
+        self.log.info(
+            {
+                "event": "planner.get_next_plan",
+                "step": state.steps_taken,
+                "context": context_for_planner,
+            }
+        )
 
-        self.log.info({"event": "planner.get_next_plan", "step": state.steps_taken})
-
-        # Llama al LLM para que genere el JSON del plan
         plan_json_str = await self.llm.generate_json(messages)
 
         try:
             plan_dict = json.loads(plan_json_str)
+            if plan_dict.get("action") == "RUN_TOOL" and not plan_dict.get(
+                "parameters"
+            ):
+                if state.extracted_data:
+                    self.log.info(
+                        "Planner no especificó parámetros, usando extracted_data como fallback."
+                    )
+                    plan_dict["parameters"] = state.extracted_data
+
             plan = Plan.model_validate(plan_dict)
             self.log.info(
                 {"event": "planner.plan_generated", "plan": plan.model_dump()}
@@ -1651,10 +1692,13 @@ class PlannerService:
                     "raw_output": plan_json_str,
                 }
             )
-            # Fallback: si el plan es inválido, decide derivar a un humano.
             return Plan(
                 action="CREATE_LEAD",
-                reasoning="El plan generado por el LLM fue inválido.",
+                reasoning="El plan generado por el LLM fue inválido o no se pudo procesar.",
+                parameters={
+                    "customer_query": state.user_query,
+                    "chat_summary": f"Error interno del agente: {e}",
+                },
             )
 
 
@@ -1693,6 +1737,7 @@ class AgentOrchestrator:
         self.executor = executor
         self.tools_specs = tools_specs
         self.log = logging.getLogger("app.agent.orchestrator")
+        self.trace_log = logging.getLogger("app.agent.trace")
 
     def _create_observation(self, tool_name: str, result: Any) -> str:
         """
@@ -1713,54 +1758,44 @@ class AgentOrchestrator:
         return f"Observación: La herramienta {tool_name} se ejecutó con éxito y devolvió: {json.dumps(str(result))}"
 
     async def run(self, state: AgentState) -> str:
-        """
-        Ejecuta el bucle del agente hasta que se decide responder al usuario
-        o se alcanza el límite de pasos.
-        """
-        self.log.info({"event": "orchestrator.start", "user_query": state.user_query})
+        self.trace_log.info(f"--- AGENT START --- | Query: '{state.user_query}'")
 
         while state.steps_taken < state.max_steps:
             state.steps_taken += 1
 
-            # 1. Planificar la siguiente acción
             plan = await self.planner.get_next_plan(state, self.tools_specs)
+            self.trace_log.info(
+                f"STEP {state.steps_taken} | PLAN: {plan.action} | Tool: {plan.tool_name or 'N/A'} | Reasoning: {plan.reasoning}"
+            )
 
-            # 2. Decidir si el bucle debe terminar
             if plan.action in ["RESPOND_USER", "ASK_USER", "CREATE_LEAD"]:
-                self.log.info(
-                    {
-                        "event": "orchestrator.finish",
-                        "reason": f"Acción final: {plan.action}",
-                        "message": plan.message_to_user,
-                    }
+                self.trace_log.info(
+                    f"--- AGENT FINISH --- | Reason: {plan.action} | Final Message: {plan.message_to_user}"
                 )
                 return (
                     plan.message_to_user
                     or "No pude procesar tu solicitud, un ejecutivo te contactará."
                 )
 
-            # 3. Ejecutar la herramienta si la acción es RUN_TOOL
             if plan.action == "RUN_TOOL":
                 tool_result = await self.executor.execute(plan)
-
-                # 4. Crear una observación y añadirla al estado para la siguiente iteración
                 observation = self._create_observation(plan.tool_name, tool_result)
                 state.observations.append(observation)
-                self.log.info(
-                    {
-                        "event": "orchestrator.step_complete",
-                        "step": state.steps_taken,
-                        "observation": observation,
-                    }
+
+                # Truncamos la observación para no llenar el log
+                obs_summary = (
+                    observation if len(observation) < 250 else f"{observation[:250]}..."
+                )
+                self.trace_log.info(
+                    f"STEP {state.steps_taken} | OBSERVATION: {obs_summary}"
                 )
             else:
                 self.log.warning(
                     {"event": "orchestrator.unknown_action", "plan": plan.model_dump()}
                 )
 
-        # 5. Si se alcanza el límite de pasos, derivar a un humano.
-        self.log.warning(
-            {"event": "orchestrator.max_steps_reached", "user_query": state.user_query}
+        self.trace_log.warning(
+            f"--- AGENT FINISH (MAX STEPS) --- | Query: '{state.user_query}'"
         )
         return "He realizado varios pasos pero aún no llego a una conclusión. Para ayudarte mejor, derivaré tu consulta a un ejecutivo."
 
@@ -1839,6 +1874,10 @@ class AgentState(BaseModel):
 
     user_query: str
     history: List[Dict[str, Any]] = Field(default_factory=list)
+
+    # Almacena los datos estructurados extraídos del user_query.
+    extracted_data: Dict[str, Any] = Field(default_factory=dict)
+
     observations: List[str] = Field(default_factory=list)
 
     # Políticas para controlar el bucle
@@ -2086,6 +2125,80 @@ class OdooService:
 
 --- FIN: app/services/odoo_service.py ---
 
+--- INICIO: app/services/data_extraction_service.py ---
+
+import logging
+import json
+from typing import Dict, Any, List
+
+from pydantic import BaseModel, Field
+
+from app.llm.base import LLMClient
+from app.utils.prompt_loader import get_data_extraction_prompt
+
+
+log = logging.getLogger("app.services.data_extraction")
+
+
+class ExtractedPartData(BaseModel):
+    """Schema para validar los datos extraídos por el LLM."""
+
+    part_description: str | None = None
+    vehicle_brand: str | None = None
+    vehicle_model: str | None = None
+    vehicle_year: int | None = None
+    engine: str | None = None
+    oem: str | None = None
+    vin: str | None = None
+
+
+class DataExtractionService:
+    def __init__(self, llm_client: LLMClient):
+        self.llm = llm_client
+        self.prompt = get_data_extraction_prompt()
+
+    async def extract_data(
+        self, user_query: str, history: List[Dict[str, Any]]
+    ) -> ExtractedPartData:
+        """
+        Llama al LLM con un prompt específico para extraer datos estructurados
+        del mensaje del usuario.
+        """
+        log.info({"event": "data_extraction.start", "user_query": user_query})
+
+        messages = [
+            {"role": "system", "content": self.prompt},
+            # TODO: Considerar añadir historial de chat si es relevante para la extracción
+            {"role": "user", "content": user_query},
+        ]
+
+        # Usamos generate_json para forzar una salida JSON válida
+        json_string = await self.llm.generate_json(messages)
+
+        try:
+            data = json.loads(json_string)
+            validated_data = ExtractedPartData.model_validate(data)
+            log.info(
+                {
+                    "event": "data_extraction.success",
+                    "data": validated_data.model_dump(),
+                }
+            )
+            return validated_data
+        except (json.JSONDecodeError, Exception) as e:
+            log.error(
+                {
+                    "event": "data_extraction.error",
+                    "error": str(e),
+                    "raw_output": json_string,
+                }
+            )
+            # Devolver un objeto vacío si la extracción falla
+            return ExtractedPartData()
+
+
+--- FIN: app/services/data_extraction_service.py ---
+
 --- INICIO: app/services/whatsapp_service.py ---
 
 import logging
@@ -2094,6 +2207,7 @@ from typing import Any, Dict
 from app.decorators.idempotency import idempotency_check
 from app.repositories.idempotency_repo import IdempotencyRepository
 from app.schemas.whatsapp import WhatsAppMessage
+from app.services.data_extraction_service import DataExtractionService
 from ..repositories.message_repo import MessageRepository
 from ..agent.state import AgentState
 from ..agent.orchestrator import AgentOrchestrator
@@ -2114,16 +2228,18 @@ class WhatsAppService:
         msg_repo: MessageRepository,
         idempotency_repo: IdempotencyRepository,
         orchestrator: AgentOrchestrator,
+        extraction_service: DataExtractionService,
     ):
         self.msg_repo = msg_repo
         self.idempotency_repo = idempotency_repo
         self.orchestrator = orchestrator
+        self.extraction_service = extraction_service
         self.log = logging.getLogger("app.services.whatsapp")
 
     @idempotency_check
     async def handle_incoming_message(self, message: WhatsAppMessage) -> Dict[str, Any]:
         """
-        Punto de entrada principal para procesar un nuevo mensaje de WhatsApp.
+        Punto de entrada principal. Ahora con un paso de extracción explícito.
         """
         wa_id = message.from_number
         body = message.text.body.strip()
@@ -2139,13 +2255,22 @@ class WhatsAppService:
             session_id, limit=self.HISTORY_LIMIT
         )
 
-        # 2. Crear el estado inicial para el agente
-        initial_state = AgentState(user_query=body, history=history_docs)
+        # 2. Llamar al servicio de extracción para obtener datos estructurados.
+        extracted_data = await self.extraction_service.extract_data(
+            user_query=body, history=history_docs
+        )
 
-        # 3. Invocar al orquestador para que ejecute el bucle de razonamiento
+        # 3. Crear el estado inicial para el agente, AHORA con los datos extraídos.
+        initial_state = AgentState(
+            user_query=body,
+            history=history_docs,
+            extracted_data=extracted_data.model_dump(exclude_none=True),
+        )
+
+        # 4. Invocar al orquestador. Su lógica interna no cambia.
         final_message = await self.orchestrator.run(initial_state)
 
-        # 4. Guardar la respuesta final del agente y enviarla
+        # 5. Guardar la respuesta final y enviarla
         await self.msg_repo.append_message(session_id, "assistant", final_message)
         self.log.info({"event": "wa.reply", "wa_id": wa_id, "body": final_message})
 
@@ -2155,7 +2280,6 @@ class WhatsAppService:
             "type": "text",
             "text": {"body": final_message},
         }
-        # El debug vendrá de los logs del agente, ya no se devuelve aquí.
         return {"ok": True, "reply": reply_payload}
 
 

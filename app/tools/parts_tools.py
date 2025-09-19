@@ -122,31 +122,51 @@ class PartsTool:
             and_terms.append({"$text": {"$search": part_description}})
 
         elem_match_filters: Dict[str, Any] = {}
+
+        # --- CORRECCIÓN DE SCHEMA: APUNTAR A 'models.brand' ---
+        # Aunque el código anterior ya lo hacía implícitamente, lo dejamos explícito
+        # para mayor claridad y alineación con tu feedback.
         if vehicle_brand:
             elem_match_filters["brand"] = self._mk_regex(vehicle_brand)
 
-        model_and_engine_filters = []
-        if vehicle_model:
-            model_and_engine_filters.append({"model": self._mk_regex(vehicle_model)})
-        if engine:
-            self.log.info(f"Añadiendo filtro por motor: {engine}")
-            model_and_engine_filters.append({"model": self._mk_regex(engine)})
-
-        if model_and_engine_filters:
-            elem_match_filters["$and"] = model_and_engine_filters
+        # --- CORRECCIÓN DE LÓGICA: COMBINAR MODELO Y MOTOR ---
+        if vehicle_model and engine:
+            # Construye una regex que busque ambos términos en cualquier orden.
+            # (?=.*elantra) y (?=.*g4gc) son "positive lookaheads".
+            # Esto asegura que ambas palabras estén presentes en el campo "model".
+            combined_regex = f"(?=.*{vehicle_model.strip()})(?=.*{engine.strip()})"
+            self.log.info(
+                f"Búsqueda combinada por modelo y motor con regex: {combined_regex}"
+            )
+            elem_match_filters["model"] = self._mk_regex(combined_regex)
+        elif vehicle_model:
+            elem_match_filters["model"] = self._mk_regex(vehicle_model)
+        elif engine:
+            # Permite buscar solo por motor si el modelo no está presente
+            elem_match_filters["model"] = self._mk_regex(engine)
+        # --- FIN DE LAS CORRECCIONES ---
 
         if vehicle_year is not None:
-            elem_match_filters["range.start"] = {"$lte": vehicle_year}
-            elem_match_filters["$or"] = [
-                {"range.end": {"$gte": vehicle_year}},
-                {"range.end": None},
-            ]
+            # Asegurarse que el año sea un entero
+            try:
+                year_int = int(vehicle_year)
+                elem_match_filters["range.start"] = {"$lte": year_int}
+                elem_match_filters["$or"] = [
+                    {"range.end": {"$gte": year_int}},
+                    {"range.end": None},
+                ]
+            except (ValueError, TypeError):
+                self.log.warning(
+                    f"vehicle_year ('{vehicle_year}') no es un entero válido. Se ignora."
+                )
 
         if elem_match_filters:
             and_terms.append({"models": {"$elemMatch": elem_match_filters}})
 
         q = {"$and": and_terms} if and_terms else {}
-        self.log.info({"event": "parts.by_semantics.query", "query": q})
+        self.log.info(
+            {"event": "parts.by_semantics.query", "query": str(q)}
+        )  # Convertir a str para evitar errores de logging
         if not q:
             return []
 

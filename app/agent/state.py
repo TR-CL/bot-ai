@@ -26,6 +26,10 @@ class AgentState(BaseModel):
 
     user_query: str
     history: List[Dict[str, Any]] = Field(default_factory=list)
+
+    # Almacena los datos estructurados extraídos del user_query.
+    extracted_data: Dict[str, Any] = Field(default_factory=dict)
+
     observations: List[str] = Field(default_factory=list)
 
     # Políticas para controlar el bucle

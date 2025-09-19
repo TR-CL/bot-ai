@@ -1,7 +1,6 @@
 from functools import lru_cache
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from fastapi import Depends
-import json
 
 from app.agent.registry import ToolRegistry
 
@@ -22,6 +21,9 @@ from .agent.orchestrator import AgentOrchestrator
 
 # Servicios
 from .services.whatsapp_service import WhatsAppService
+from .services.data_extraction_service import (
+    DataExtractionService,
+)
 
 
 @lru_cache(maxsize=1)
@@ -129,10 +131,17 @@ def get_agent_orchestrator(
 # --- Main Service ---
 
 
+def get_data_extraction_service(
+    llm_client: OllamaClient = Depends(get_llm_client),
+) -> DataExtractionService:
+    return DataExtractionService(llm_client=llm_client)
+
+
 def get_whatsapp_service(
     msg_repo: MessageRepository = Depends(get_message_repo),
     idempotency_repo: IdempotencyRepository = Depends(get_idempotency_repo),
     orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
+    extraction_service: DataExtractionService = Depends(get_data_extraction_service),
 ) -> WhatsAppService:
     """
     Construye el WhatsAppService con su única dependencia principal ahora: el orquestador.
@@ -141,4 +150,5 @@ def get_whatsapp_service(
         msg_repo=msg_repo,
         idempotency_repo=idempotency_repo,
         orchestrator=orchestrator,
+        extraction_service=extraction_service,  # Pasamos el servicio de extracción
     )

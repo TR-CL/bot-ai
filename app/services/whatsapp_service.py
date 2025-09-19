@@ -4,6 +4,7 @@ from typing import Any, Dict
 from app.decorators.idempotency import idempotency_check
 from app.repositories.idempotency_repo import IdempotencyRepository
 from app.schemas.whatsapp import WhatsAppMessage
+from app.services.data_extraction_service import DataExtractionService
 from ..repositories.message_repo import MessageRepository
 from ..agent.state import AgentState
 from ..agent.orchestrator import AgentOrchestrator
@@ -24,16 +25,18 @@ class WhatsAppService:
         msg_repo: MessageRepository,
         idempotency_repo: IdempotencyRepository,
         orchestrator: AgentOrchestrator,
+        extraction_service: DataExtractionService,
     ):
         self.msg_repo = msg_repo
         self.idempotency_repo = idempotency_repo
         self.orchestrator = orchestrator
+        self.extraction_service = extraction_service
         self.log = logging.getLogger("app.services.whatsapp")
 
     @idempotency_check
     async def handle_incoming_message(self, message: WhatsAppMessage) -> Dict[str, Any]:
         """
-        Punto de entrada principal para procesar un nuevo mensaje de WhatsApp.
+        Punto de entrada principal. Ahora con un paso de extracción explícito.
         """
         wa_id = message.from_number
         body = message.text.body.strip()
@@ -49,13 +52,22 @@ class WhatsAppService:
             session_id, limit=self.HISTORY_LIMIT
         )
 
-        # 2. Crear el estado inicial para el agente
-        initial_state = AgentState(user_query=body, history=history_docs)
+        # 2. Llamar al servicio de extracción para obtener datos estructurados.
+        extracted_data = await self.extraction_service.extract_data(
+            user_query=body, history=history_docs
+        )
 
-        # 3. Invocar al orquestador para que ejecute el bucle de razonamiento
+        # 3. Crear el estado inicial para el agente, AHORA con los datos extraídos.
+        initial_state = AgentState(
+            user_query=body,
+            history=history_docs,
+            extracted_data=extracted_data.model_dump(exclude_none=True),
+        )
+
+        # 4. Invocar al orquestador. Su lógica interna no cambia.
         final_message = await self.orchestrator.run(initial_state)
 
-        # 4. Guardar la respuesta final del agente y enviarla
+        # 5. Guardar la respuesta final y enviarla
         await self.msg_repo.append_message(session_id, "assistant", final_message)
         self.log.info({"event": "wa.reply", "wa_id": wa_id, "body": final_message})
 
@@ -65,5 +77,4 @@ class WhatsAppService:
             "type": "text",
             "text": {"body": final_message},
         }
-        # El debug vendrá de los logs del agente, ya no se devuelve aquí.
         return {"ok": True, "reply": reply_payload}
