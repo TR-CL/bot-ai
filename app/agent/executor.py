@@ -1,36 +1,64 @@
+import asyncio
 import logging
-from typing import Any, Dict
+from typing import Any, Dict, List
+import json
 
 from app.agent.registry import ToolRegistry
-from app.agent.state import Plan
+from app.utils.serializers import json_default, slim_parts
 
 
 class ToolExecutor:
-    def __init__(self, registry: ToolRegistry):  # Su única dependencia es el registro
+    _SLIMMABLE_TOOLS = {"search_parts_by_details", "search_parts_by_oem"}
+
+    def __init__(self, registry: ToolRegistry):
         self.registry = registry
         self.log = logging.getLogger("app.agent.executor")
 
-    async def execute(self, plan: Plan) -> Dict[str, Any]:
-        tool_name = plan.tool_name
+    async def _execute_one(self, tool_call: Dict[str, Any]) -> Dict[str, Any]:
+        """Ejecuta una única llamada a herramienta y formatea el resultado."""
+        func_details = tool_call.get("function", {})
+        tool_name = func_details.get("name")
+        arguments = func_details.get("arguments", {})
+        call_id = tool_call.get("id")
+
         if not tool_name or tool_name not in self.registry:
-            error_msg = f"Herramienta '{tool_name}' no encontrada en el registro."
-            self.log.error({"event": "executor.tool_not_found", "tool_name": tool_name})
-            return {"error": error_msg}
+            error_msg = f"Herramienta '{tool_name}' no encontrada."
+            self.log.error(error_msg)
+            return {
+                "id": call_id,
+                "name": tool_name,
+                "content": json.dumps({"error": error_msg}),
+            }
 
         tool_function = self.registry[tool_name]
-
         self.log.info(
-            {
-                "event": "executor.executing_tool",
-                "tool_name": tool_name,
-                "params": plan.parameters,
-            }
+            {"event": "executor.executing", "tool": tool_name, "args": arguments}
         )
 
         try:
-            result = await tool_function(name=tool_name, arguments=plan.parameters)
-            self.log.info({"event": "executor.tool_success", "tool_name": tool_name})
-            return result
+            result = await tool_function(name=tool_name, arguments=arguments)
+
+            # Simplificar resultados de búsqueda de piezas antes de devolverlos
+            if tool_name in self._SLIMMABLE_TOOLS:
+                result = slim_parts(result)
+
+            return {
+                "id": call_id,
+                "name": tool_name,
+                "content": json.dumps(result, default=json_default),
+            }
         except Exception as e:
-            self.log.exception({"event": "executor.tool_error", "tool_name": tool_name})
-            return {"error": f"Error al ejecutar la herramienta '{tool_name}': {e}"}
+            self.log.exception({"event": "executor.error", "tool": tool_name})
+            return {
+                "id": call_id,
+                "name": tool_name,
+                "content": json.dumps({"error": str(e)}),
+            }
+
+    async def execute_calls(
+        self, tool_calls: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """Ejecuta una lista de llamadas a herramientas en paralelo."""
+        tasks = [self._execute_one(call) for call in tool_calls]
+        results = await asyncio.gather(*tasks)
+        return results

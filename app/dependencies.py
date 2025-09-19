@@ -15,15 +15,10 @@ from .tools.google_search_tool import GOOGLE_SEARCH_TOOL_SPEC, GoogleSearchTool
 from .tools.odoo_tool import ODOO_LEAD_TOOL_SPEC, OdooTool
 
 # Arquitectura del Agente
-from .agent.planner import PlannerService
 from .agent.executor import ToolExecutor
-from .agent.orchestrator import AgentOrchestrator
 
 # Servicios
 from .services.whatsapp_service import WhatsAppService
-from .services.data_extraction_service import (
-    DataExtractionService,
-)
 
 
 @lru_cache(maxsize=1)
@@ -91,12 +86,6 @@ def get_tool_specs() -> list:
     ]
 
 
-def get_planner_service(
-    llm_client: OllamaClient = Depends(get_llm_client),
-) -> PlannerService:
-    return PlannerService(llm_client=llm_client)
-
-
 def get_tool_registry(
     parts_tool: PartsTool = Depends(get_parts_tool),
     google_tool: GoogleSearchTool = Depends(get_google_search_tool),
@@ -120,35 +109,20 @@ def get_tool_executor(
     return ToolExecutor(registry=registry)
 
 
-def get_agent_orchestrator(
-    planner: PlannerService = Depends(get_planner_service),
-    executor: ToolExecutor = Depends(get_tool_executor),
-    tool_specs: list = Depends(get_tool_specs),
-) -> AgentOrchestrator:
-    return AgentOrchestrator(planner=planner, executor=executor, tools_specs=tool_specs)
-
-
 # --- Main Service ---
-
-
-def get_data_extraction_service(
-    llm_client: OllamaClient = Depends(get_llm_client),
-) -> DataExtractionService:
-    return DataExtractionService(llm_client=llm_client)
 
 
 def get_whatsapp_service(
     msg_repo: MessageRepository = Depends(get_message_repo),
     idempotency_repo: IdempotencyRepository = Depends(get_idempotency_repo),
-    orchestrator: AgentOrchestrator = Depends(get_agent_orchestrator),
-    extraction_service: DataExtractionService = Depends(get_data_extraction_service),
+    llm_client: OllamaClient = Depends(get_llm_client),
+    tool_executor: ToolExecutor = Depends(get_tool_executor),
+    tool_specs: list = Depends(get_tool_specs),
 ) -> WhatsAppService:
-    """
-    Construye el WhatsAppService con su única dependencia principal ahora: el orquestador.
-    """
     return WhatsAppService(
         msg_repo=msg_repo,
         idempotency_repo=idempotency_repo,
-        orchestrator=orchestrator,
-        extraction_service=extraction_service,  # Pasamos el servicio de extracción
+        llm_client=llm_client,
+        tool_executor=tool_executor,
+        tool_specs=tool_specs,
     )
