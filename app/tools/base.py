@@ -16,7 +16,9 @@ class ToolInterface(ABC):
         pass
 
     @abstractmethod
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         """
         Punto de entrada único para ejecutar la lógica de la herramienta.
         """

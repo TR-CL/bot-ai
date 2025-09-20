@@ -6,6 +6,8 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
 
     stage: Literal["dev", "prd"] = "dev"
+    odoo_simulation_mode: bool = True
+
     log_file_path: str = "app.log"
 
     message_ttl_seconds: int = 60 * 60 * 24 * 30

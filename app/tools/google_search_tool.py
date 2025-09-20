@@ -106,7 +106,9 @@ class GoogleSearchTool(ToolInterface):
             self.log.error(f"Error inesperado en Google Search: {e}", exc_info=True)
             return [{"error": "Error inesperado durante la búsqueda en Google."}]
 
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]):
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         if tool_name == "search_google_for_oem":
             return await self.search(**arguments)
         raise ValueError(f"Herramienta no encontrada en GoogleSearchTool: {tool_name}")

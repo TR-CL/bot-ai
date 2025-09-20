@@ -14,7 +14,9 @@ class ToolExecutor:
         self.registry = registry
         self.log = logging.getLogger("app.agent.executor")
 
-    async def _execute_one(self, tool_call: Dict[str, Any]) -> Dict[str, Any]:
+    async def _execute_one(
+        self, tool_call: Dict[str, Any], session_id: str
+    ) -> Dict[str, Any]:
         """Ejecuta una única llamada a herramienta y formatea el resultado."""
         func_details = tool_call.get("function", {})
         tool_name = func_details.get("name")
@@ -36,9 +38,10 @@ class ToolExecutor:
         )
 
         try:
-            result = await tool_function(tool_name=tool_name, arguments=arguments)
+            result = await tool_function(
+                tool_name=tool_name, arguments=arguments, session_id=session_id
+            )
 
-            # Simplificar resultados de búsqueda de piezas antes de devolverlos
             if tool_name in self._SLIMMABLE_TOOLS:
                 result = slim_parts(result)
 
@@ -56,9 +59,9 @@ class ToolExecutor:
             }
 
     async def execute_calls(
-        self, tool_calls: List[Dict[str, Any]]
+        self, tool_calls: List[Dict[str, Any]], session_id: str
     ) -> List[Dict[str, Any]]:
         """Ejecuta una lista de llamadas a herramientas en paralelo."""
-        tasks = [self._execute_one(call) for call in tool_calls]
+        tasks = [self._execute_one(call, session_id) for call in tool_calls]
         results = await asyncio.gather(*tasks)
         return results

@@ -97,7 +97,9 @@ class PartsTool(ToolInterface):
     def _mk_regex(val: Optional[str]) -> Optional[Dict[str, Any]]:
         return {"$regex": val, "$options": "i"} if val else None
 
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         """
         El dispatcher ahora dirige a la función correcta de forma explícita,
         lo que es más claro que usar `inspect`.

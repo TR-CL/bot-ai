@@ -13,7 +13,8 @@ Este documento detalla un conjunto de casos de prueba para validar la lógica, r
 | **ID de Prueba** | TC01\_SUCCESS\_OEM |
 | **Objetivo** | Validar la ruta más directa y precisa: el usuario proporciona un número de parte (OEM) y el sistema lo encuentra. |
 | **Mensaje de Entrada** | busco el repuesto con oem 25100-23001 |
-| **Comportamiento Esperado** | 1\. **LLM \- Turno 1:** El LLM debe generar un tool\_calls que contenga una única llamada a la herramienta search\_parts\_by\_oem con los argumentos {"oem": "25100-23001"}. |
+| **Comportamiento Esperado** | 1\. **LLM \- Turno 1:** El LLM debe generar un tool\_
+calls que contenga una única llamada a la herramienta search\_parts\_by\_oem con los argumentos {"oem": "25100-23001"}. |
 
 2. **Executor:** La herramienta se ejecuta y devuelve los resultados de la base de datos (basado en el archivo productos.txt que me compartiste, debería encontrar la "Bomba De Agua").  
 3. **LLM \- Turno 2:** Con los resultados de la herramienta en el contexto, el LLM debe generar una respuesta final para el usuario, listando la "Bomba De Agua ONNURI" encontrada.  
