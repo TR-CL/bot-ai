@@ -4,6 +4,7 @@ import logging
 from typing import Any, Dict, List, Tuple
 import httpx
 from ..config import settings
+from ..utils.prompt_loader import get_fallback_prompt_template
 
 
 class OllamaClient:
@@ -20,20 +21,16 @@ class OllamaClient:
         """Extrae tool_calls tanto en modo nativo como fallback."""
         message = response_json.get("message", {})
 
-        # Modo Nativo: La API devuelve una estructura 'tool_calls'
         if message.get("tool_calls"):
             self.log.info("Native tool calls detected.")
             return message["tool_calls"]
 
-        # Modo Fallback: El modelo escribe un bloque de código JSON en su respuesta de texto
         content = message.get("content", "")
         try:
-            # Patrón para encontrar ```json [...] ```
             match = re.search(r"```json\s*([\s\S]*?)\s*```", content)
             if match:
                 json_str = match.group(1)
                 data = json.loads(json_str)
-                # El JSON debe contener la clave 'tool_calls'
                 if isinstance(data, dict) and "tool_calls" in data:
                     self.log.info("Fallback tool calls extracted from JSON block.")
                     return data["tool_calls"]
@@ -57,36 +54,51 @@ class OllamaClient:
             "stream": False,
         }
 
-        # Adaptar la llamada según el modo de tool-calling
         if self.tool_mode == "native":
             payload["tools"] = tools
         else:  # Modo Fallback
             system_prompt = messages[0].get("content", "")
             tools_spec_str = json.dumps(tools, indent=2)
-            prompt_with_tools = (
-                f"{system_prompt}\n\n## Herramientas Disponibles\n"
-                "Si necesitas usar una herramienta, responde con un bloque de código JSON que contenga "
-                "una clave 'tool_calls' con una lista de las herramientas a ejecutar.\n"
-                f"Especificación de herramientas:\n{tools_spec_str}"
+            fallback_template = get_fallback_prompt_template()
+            prompt_with_tools = fallback_template.format(
+                system_prompt=system_prompt, tools_json=tools_spec_str
             )
-            # Modificamos el mensaje del sistema para esta llamada
             messages[0]["content"] = prompt_with_tools
 
-        self.log.debug({"event": "ollama.request", "msg_count": len(messages)})
+        self.log.debug(
+            {
+                "event": "ollama.request_payload",
+                "payload": json.dumps(payload, ensure_ascii=False, indent=2),
+            }
+        )
 
         try:
             r = await self._http.post(f"{self.host}/api/chat", json=payload)
             r.raise_for_status()
             response_data = r.json()
 
-            # Extraer la respuesta de texto y las herramientas planificadas
+            self.log.debug(
+                {
+                    "event": "ollama.response_payload",
+                    "response": json.dumps(response_data, ensure_ascii=False, indent=2),
+                }
+            )
+
             content = response_data.get("message", {}).get("content", "")
             tool_calls = self._extract_tool_calls(response_data)
 
             return content, tool_calls
 
-        except httpx.HTTPError as e:
-            self.log.error(f"Ollama HTTP error: {e}", exc_info=True)
+        except httpx.HTTPStatusError as e:
+            error_body = e.response.text
+            self.log.error(
+                {
+                    "event": "ollama.http_status_error",
+                    "status_code": e.response.status_code,
+                    "error_body": error_body,
+                },
+                exc_info=True,
+            )
             return (
                 "Hubo un error de comunicación con el asistente. Por favor, intenta más tarde.",
                 [],

@@ -2,6 +2,8 @@ import logging
 from typing import Any, Dict, List, Optional
 import httpx
 
+from app.tools.base import ToolInterface
+
 
 GOOGLE_SEARCH_TOOL_SPEC = {
     "type": "function",
@@ -26,12 +28,17 @@ GOOGLE_SEARCH_TOOL_SPEC = {
 }
 
 
-class GoogleSearchTool:
+class GoogleSearchTool(ToolInterface):
+
     def __init__(self, api_key: str, search_engine_id: str):
         self.api_key = api_key
         self.search_engine_id = search_engine_id
         self.base_url = "https://www.googleapis.com/customsearch/v1"
         self.log = logging.getLogger("app.tools.google")
+
+    def get_specs(self) -> List[Dict[str, Any]]:
+        """Devuelve las especificaciones para las dos funciones de esta herramienta."""
+        return [GOOGLE_SEARCH_TOOL_SPEC]
 
     async def search(
         self, vin: str, part_description: str, num_results: int = 5
@@ -99,7 +106,7 @@ class GoogleSearchTool:
             self.log.error(f"Error inesperado en Google Search: {e}", exc_info=True)
             return [{"error": "Error inesperado durante la búsqueda en Google."}]
 
-    async def dispatch(self, name: str, arguments: Dict[str, Any]):
-        if name == "search_google_for_oem":
+    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]):
+        if tool_name == "search_google_for_oem":
             return await self.search(**arguments)
-        raise ValueError(f"Herramienta no encontrada en GoogleSearchTool: {name}")
+        raise ValueError(f"Herramienta no encontrada en GoogleSearchTool: {tool_name}")

@@ -1,5 +1,7 @@
 import logging
 from typing import Any, Dict
+
+from app.tools.base import ToolInterface
 from ..services.odoo_service import OdooService
 
 log = logging.getLogger("app.tools.odoo")
@@ -32,9 +34,12 @@ ODOO_LEAD_TOOL_SPEC = {
 }
 
 
-class OdooTool:
+class OdooTool(ToolInterface):
     def __init__(self):
         self.service = OdooService()
+
+    def get_specs(self) -> list[Dict[str, Any]]:
+        return [ODOO_LEAD_TOOL_SPEC]
 
     async def create_lead(
         self, customer_query: str, customer_phone: str, chat_summary: str
@@ -52,12 +57,12 @@ class OdooTool:
         )
         return result
 
-    async def dispatch(self, name: str, arguments: Dict[str, Any]):
-        if name == "create_odoo_lead":
+    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]):
+        if tool_name == "create_odoo_lead":
             if "customer_phone" not in arguments or not arguments["customer_phone"]:
                 log.warning(
                     "customer_phone no fue proporcionado por el LLM en la llamada a Odoo."
                 )
                 arguments["customer_phone"] = "N/A"
             return await self.create_lead(**arguments)
-        raise ValueError(f"Herramienta no encontrada en OdooTool: {name}")
+        raise ValueError(f"Herramienta no encontrada en OdooTool: {tool_name}")

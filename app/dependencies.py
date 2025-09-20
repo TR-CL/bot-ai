@@ -1,8 +1,11 @@
+import logging
 from functools import lru_cache
+from typing import Any, Dict, List, Optional
 from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 from fastapi import Depends
 
 from app.agent.registry import ToolRegistry
+from app.decorators import logging
 
 from .config import settings
 from .llm.ollama_client import OllamaClient
@@ -10,9 +13,12 @@ from .repositories.message_repo import MessageRepository
 from .repositories.idempotency_repo import IdempotencyRepository
 
 # Herramientas
-from .tools.parts_tools import PartsTool, DETAILS_SEARCH_TOOL_SPEC, OEM_SEARCH_TOOL_SPEC
-from .tools.google_search_tool import GOOGLE_SEARCH_TOOL_SPEC, GoogleSearchTool
-from .tools.odoo_tool import ODOO_LEAD_TOOL_SPEC, OdooTool
+from app.tools.base import ToolInterface
+from app.tools.parts_tools import PartsTool
+from app.tools.google_search_tool import (
+    GoogleSearchTool,
+)
+from app.tools.odoo_tool import OdooTool
 
 # Arquitectura del Agente
 from .agent.executor import ToolExecutor
@@ -55,58 +61,55 @@ def get_idempotency_repo(
 # --- Tools ---
 
 
-def get_parts_tool(db: AsyncIOMotorDatabase = Depends(get_db)) -> PartsTool:
-    return PartsTool(db)
-
-
 @lru_cache(maxsize=1)
-def get_google_search_tool() -> GoogleSearchTool:
-    return GoogleSearchTool(
-        api_key=settings.google_api_key,
-        search_engine_id=settings.google_search_engine_id,
-    )
-
-
-@lru_cache(maxsize=1)
-def get_odoo_tool() -> OdooTool:
-    return OdooTool()
-
-
-# --- Componentes de la Arquitectura del Agente ---
-
-
-@lru_cache(maxsize=1)
-def get_tool_specs() -> list:
-    """Provee la lista de especificaciones JSON de las herramientas."""
+def get_all_tools(db: AsyncIOMotorDatabase = Depends(get_db)) -> List[ToolInterface]:
+    """
+    Construye y devuelve una lista con todas las instancias de herramientas disponibles.
+    Añadir una nueva herramienta es tan simple como añadirla a esta lista.
+    """
     return [
-        DETAILS_SEARCH_TOOL_SPEC,
-        OEM_SEARCH_TOOL_SPEC,
-        GOOGLE_SEARCH_TOOL_SPEC,
-        ODOO_LEAD_TOOL_SPEC,
+        PartsTool(db),
+        GoogleSearchTool(
+            api_key=settings.google_api_key,
+            search_engine_id=settings.google_search_engine_id,
+        ),
+        OdooTool(),
     ]
 
 
 def get_tool_registry(
-    parts_tool: PartsTool = Depends(get_parts_tool),
-    google_tool: GoogleSearchTool = Depends(get_google_search_tool),
-    odoo_tool: OdooTool = Depends(get_odoo_tool),
+    tools: List[ToolInterface] = Depends(get_all_tools),
 ) -> ToolRegistry:
     """
-    Construye y devuelve el registro central de herramientas.
-    Este es el único lugar que necesita saber sobre las implementaciones específicas.
+    Construye el registro de herramientas dinámicamente.
+    Asocia cada 'nombre de función' con el método 'dispatch' de su herramienta correspondiente.
     """
-    return {
-        "search_parts_by_details": parts_tool.dispatch,
-        "search_parts_by_oem": parts_tool.dispatch,
-        "search_google_for_oem": google_tool.dispatch,
-        "create_odoo_lead": odoo_tool.dispatch,
-    }
+    registry = {}
+    for tool in tools:
+        for spec in tool.get_specs():
+            tool_name = spec.get("function", {}).get("name")
+            if tool_name:
+                registry[tool_name] = tool.dispatch
+    return registry
 
 
 def get_tool_executor(
     registry: ToolRegistry = Depends(get_tool_registry),
 ) -> ToolExecutor:
     return ToolExecutor(registry=registry)
+
+
+def get_tool_specs(
+    tools: List[ToolInterface] = Depends(get_all_tools),
+) -> List[Dict[str, Any]]:
+    """
+    Genera dinámicamente la lista completa de especificaciones
+    iterando sobre las herramientas registradas.
+    """
+    all_specs = []
+    for tool in tools:
+        all_specs.extend(tool.get_specs())
+    return all_specs
 
 
 # --- Main Service ---

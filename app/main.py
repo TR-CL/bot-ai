@@ -2,10 +2,12 @@ import logging
 from fastapi import FastAPI, Request, Depends, HTTPException
 from fastapi.responses import JSONResponse
 
+from app import db
+
 from .schemas.whatsapp import WhatsAppWebhook, WhatsAppMessage
 from .services.whatsapp_service import WhatsAppService
 from .logging_config import setup_logging
-from .dependencies import get_whatsapp_service
+from .dependencies import get_db, get_whatsapp_service
 from .middleware import CorrelationIdMiddleware  # Importamos el middleware
 
 setup_logging()
@@ -18,7 +20,13 @@ app.add_middleware(CorrelationIdMiddleware)
 
 @app.on_event("startup")
 async def startup_event():
-    pass
+    # Limpiar base de datos para pruebas.
+    db = get_db()
+
+    await db["messages"].delete_many({})
+    await db["idempotency_locks"].delete_many({})
+    # remover app.log
+    open("app.log", "w").close()
 
 
 @app.get("/health")

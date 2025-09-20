@@ -36,7 +36,7 @@ class ToolExecutor:
         )
 
         try:
-            result = await tool_function(name=tool_name, arguments=arguments)
+            result = await tool_function(tool_name=tool_name, arguments=arguments)
 
             # Simplificar resultados de búsqueda de piezas antes de devolverlos
             if tool_name in self._SLIMMABLE_TOOLS:

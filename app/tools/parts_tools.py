@@ -4,6 +4,8 @@ from pymongo import DESCENDING, TEXT
 from motor.motor_asyncio import AsyncIOMotorDatabase
 import logging
 
+from app.tools.base import ToolInterface
+
 DETAILS_SEARCH_TOOL_SPEC = {
     "type": "function",
     "function": {
@@ -18,10 +20,9 @@ DETAILS_SEARCH_TOOL_SPEC = {
                 "vehicle_year": {"type": "integer"},
                 "engine": {
                     "type": "string",
-                    "description": "El código del motor del vehículo, si el cliente lo proporciona (ej: 'G4GC', 'EJ255').",
+                    "description": "El código del motor del vehículo (ej: 'G4GC').",
                 },
-                "oem": {"type": "string"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50, "default": 8},
+                "limit": {"type": "integer", "default": 8},
             },
             "required": ["part_description", "vehicle_model", "vehicle_year"],
         },
@@ -47,7 +48,7 @@ OEM_SEARCH_TOOL_SPEC = {
 }
 
 
-class PartsTool:
+class PartsTool(ToolInterface):
     """
     Herramienta optimizada para buscar repuestos en la base de datos,
     utilizando las mejores prácticas de MongoDB para un rendimiento de producción.
@@ -56,6 +57,10 @@ class PartsTool:
     def __init__(self, db: AsyncIOMotorDatabase):
         self.col = db["products"]
         self.log = logging.getLogger("app.tools.parts")
+
+    def get_specs(self) -> List[Dict[str, Any]]:
+        """Devuelve las especificaciones para las dos funciones de esta herramienta."""
+        return [DETAILS_SEARCH_TOOL_SPEC, OEM_SEARCH_TOOL_SPEC]
 
     async def ensure_indexes(self):
         """
@@ -92,10 +97,23 @@ class PartsTool:
     def _mk_regex(val: Optional[str]) -> Optional[Dict[str, Any]]:
         return {"$regex": val, "$options": "i"} if val else None
 
-    async def _by_oem(self, oem: str, limit: int) -> List[Dict[str, Any]]:
-        """Búsqueda por OEM mejorada: busca en el campo principal y en las referencias."""
-        limit = int(limit or 8)
-        # Busca una coincidencia exacta en el campo 'oem' O en el array 'oem_references'
+    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
+        """
+        El dispatcher ahora dirige a la función correcta de forma explícita,
+        lo que es más claro que usar `inspect`.
+        """
+        self.log.info(
+            {"event": "parts_tool.dispatch", "tool_name": tool_name, "args": arguments}
+        )
+        if tool_name == "search_parts_by_details":
+            return await self._search_by_details(**arguments)
+        elif tool_name == "search_parts_by_oem":
+            return await self._search_by_oem(**arguments)
+        else:
+            raise ValueError(f"Función desconocida '{tool_name}' en PartsTool.")
+
+    async def _search_by_oem(self, oem: str, limit: int = 5) -> List[Dict[str, Any]]:
+        """Búsqueda por OEM."""
         q = {
             "$or": [
                 {"oem": {"$regex": f"^{oem}$", "$options": "i"}},
@@ -104,133 +122,56 @@ class PartsTool:
         }
         self.log.debug({"event": "parts.by_oem", "query": q, "limit": limit})
         cur = self.col.find(q).limit(limit)
-        return [d async for d in cur]
+        results = [d async for d in cur]
+        self.log.info({"event": "parts.by_oem.result", "count": len(results)})
+        return results
 
-    async def _by_semantics(
+    async def _search_by_details(
         self,
-        part_description: Optional[str],
-        vehicle_brand: Optional[str],
-        vehicle_model: Optional[str],
-        vehicle_year: Optional[int],
-        engine: Optional[str],
-        limit: int,
+        part_description: str,
+        vehicle_model: str,
+        vehicle_year: int,
+        vehicle_brand: Optional[str] = None,
+        engine: Optional[str] = None,
+        limit: int = 8,
     ) -> List[Dict[str, Any]]:
-        limit = int(limit or 8)
-        and_terms: List[Dict[str, Any]] = []
+        """Búsqueda semántica (por detalles)."""
 
+        and_terms: List[Dict[str, Any]] = []
         if part_description:
             and_terms.append({"$text": {"$search": part_description}})
 
         elem_match_filters: Dict[str, Any] = {}
-
-        # --- CORRECCIÓN DE SCHEMA: APUNTAR A 'models.brand' ---
-        # Aunque el código anterior ya lo hacía implícitamente, lo dejamos explícito
-        # para mayor claridad y alineación con tu feedback.
         if vehicle_brand:
-            elem_match_filters["brand"] = self._mk_regex(vehicle_brand)
+            elem_match_filters["brand"] = {"$regex": vehicle_brand, "$options": "i"}
 
-        # --- CORRECCIÓN DE LÓGICA: COMBINAR MODELO Y MOTOR ---
-        if vehicle_model and engine:
-            # Construye una regex que busque ambos términos en cualquier orden.
-            # (?=.*elantra) y (?=.*g4gc) son "positive lookaheads".
-            # Esto asegura que ambas palabras estén presentes en el campo "model".
-            combined_regex = f"(?=.*{vehicle_model.strip()})(?=.*{engine.strip()})"
-            self.log.info(
-                f"Búsqueda combinada por modelo y motor con regex: {combined_regex}"
-            )
-            elem_match_filters["model"] = self._mk_regex(combined_regex)
-        elif vehicle_model:
-            elem_match_filters["model"] = self._mk_regex(vehicle_model)
-        elif engine:
-            # Permite buscar solo por motor si el modelo no está presente
-            elem_match_filters["model"] = self._mk_regex(engine)
-        # --- FIN DE LAS CORRECCIONES ---
+        model_query_parts = []
+        if vehicle_model:
+            model_query_parts.append(f"(?=.*{vehicle_model.strip()})")
+        if engine:
+            model_query_parts.append(f"(?=.*{engine.strip()})")
 
-        if vehicle_year is not None:
-            # Asegurarse que el año sea un entero
-            try:
-                year_int = int(vehicle_year)
-                elem_match_filters["range.start"] = {"$lte": year_int}
-                elem_match_filters["$or"] = [
-                    {"range.end": {"$gte": year_int}},
-                    {"range.end": None},
-                ]
-            except (ValueError, TypeError):
-                self.log.warning(
-                    f"vehicle_year ('{vehicle_year}') no es un entero válido. Se ignora."
-                )
+        if model_query_parts:
+            combined_regex = "".join(model_query_parts)
+            elem_match_filters["model"] = {"$regex": combined_regex, "$options": "i"}
+
+        if vehicle_year:
+            year_int = int(vehicle_year)
+            elem_match_filters["range.start"] = {"$lte": year_int}
+            elem_match_filters["$or"] = [
+                {"range.end": {"$gte": year_int}},
+                {"range.end": None},
+            ]
 
         if elem_match_filters:
             and_terms.append({"models": {"$elemMatch": elem_match_filters}})
 
         q = {"$and": and_terms} if and_terms else {}
-        self.log.info(
-            {"event": "parts.by_semantics.query", "query": str(q)}
-        )  # Convertir a str para evitar errores de logging
         if not q:
             return []
 
+        self.log.info({"event": "parts.by_details.query", "query": str(q)})
         cur = self.col.find(q).sort("stocks.available", DESCENDING).limit(limit)
-        return [d async for d in cur]
-
-    async def search_intelligent(
-        self,
-        part_description: str | None = None,
-        vehicle_brand: str | None = None,
-        vehicle_model: str | None = None,
-        vehicle_year: int | None = None,
-        engine: str | None = None,
-        oem: str | None = None,
-        vin: str | None = None,
-        limit: int = 8,
-        **_ignored,
-    ) -> List[Dict[str, Any]]:
-        self.log.info(
-            {
-                "event": "search_intelligent.received_args",
-                "part_description": part_description,
-                "vehicle_brand": vehicle_brand,
-                "vehicle_model": vehicle_model,
-                "vehicle_year": vehicle_year,
-                "engine": engine,
-                "oem": oem,
-                "limit": limit,
-            }
-        )
-
-        if oem and isinstance(oem, str) and oem.lower() != "nan":
-            found = await self._by_oem(oem.strip(), limit)
-            if found:
-                self.log.info(
-                    {"event": "search_intelligent.found_by_oem", "count": len(found)}
-                )
-                return found
-
-        results = await self._by_semantics(
-            part_description, vehicle_brand, vehicle_model, vehicle_year, engine, limit
-        )
-
-        self.log.info(
-            {"event": "search_intelligent.found_by_semantics", "count": len(results)}
-        )
+        results = [d async for d in cur]
+        self.log.info({"event": "parts.by_details.result", "count": len(results)})
         return results
-
-    async def dispatch(self, name: str, arguments: Dict[str, Any]):
-        if name in ("search_parts_by_details", "search_parts_by_oem"):
-            sig = inspect.signature(self.search_intelligent)
-            valid_args = {param.name for param in sig.parameters.values()}
-            filtered_args = {k: v for k, v in arguments.items() if k in valid_args}
-
-            unexpected_args = set(arguments.keys()) - valid_args
-            if unexpected_args:
-                self.log.warning(
-                    {
-                        "event": "dispatch.unexpected_args",
-                        "tool_name": name,
-                        "unexpected": list(unexpected_args),
-                    }
-                )
-
-            return await self.search_intelligent(**filtered_args)
-
-        raise ValueError(f"Tool not found: {name}")

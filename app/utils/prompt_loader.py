@@ -21,19 +21,33 @@ def _read_file(filename: str, default: str = "") -> str:
         return default
 
 
-def _read_json_file(filename: str, default: dict = None) -> dict:
+def _read_json_file(filename: str, default: dict = {}) -> dict:
     """Helper to read and parse a JSON file."""
     content = _read_file(filename, default="{}")
     try:
         return json.loads(content)
     except json.JSONDecodeError:
         log.exception("Failed to parse JSON from %s", filename)
-        return default or {}
+        return default
 
 
 def get_system_prompt() -> str:
     """Loads the main system prompt from a markdown file."""
     return _read_file("system.md", "Eres un asistente de ventas de repuestos.")
+
+
+def get_fallback_prompt_template() -> str:
+    """
+    Carga la plantilla de prompt para el modo de tool-calling de fallback.
+    Esta plantilla debe contener placeholders como {system_prompt} y {tools_json}.
+    """
+    default_template = (
+        "{system_prompt}\n\n## Herramientas Disponibles\n"
+        "Si necesitas usar una herramienta, responde con un bloque de código JSON que contenga "
+        "una clave 'tool_calls' con una lista de las herramientas a ejecutar.\n"
+        "Especificación de herramientas:\n{tools_json}"
+    )
+    return _read_file("fallback_template.md", default=default_template)
 
 
 def get_data_extraction_prompt() -> str:
