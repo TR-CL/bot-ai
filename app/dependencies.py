@@ -1,31 +1,23 @@
 import logging
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from typing import Any, Dict, List
+
 from fastapi import Depends
+from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 
+from app.agent.executor import ToolExecutor
 from app.agent.registry import ToolRegistry
-from app.decorators import logging
+from app.config import settings
 from app.external.whatsapp_client import WhatsAppClient
-
-from .config import settings
-from .llm.ollama_client import OllamaClient
-from .repositories.message_repo import MessageRepository
-from .repositories.idempotency_repo import IdempotencyRepository
-
-# Herramientas
+from app.llm.ollama_client import OllamaClient
+from app.repositories.idempotency_repo import IdempotencyRepository
+from app.repositories.message_repo import MessageRepository
+from app.services.whatsapp_service import WhatsAppService
 from app.tools.base import ToolInterface
-from app.tools.parts_tools import PartsTool
-from app.tools.google_search_tool import (
-    GoogleSearchTool,
-)
+from app.tools.google_search_tool import GoogleSearchTool
 from app.tools.odoo_tool import OdooTool
-
-# Arquitectura del Agente
-from .agent.executor import ToolExecutor
-
-# Servicios
-from .services.whatsapp_service import WhatsAppService
+from app.tools.parts_tools import PartsTool
+from app.tools.vision_tool import VisionTool
 
 
 @lru_cache(maxsize=1)
@@ -46,6 +38,12 @@ def get_llm_client() -> OllamaClient:
     return OllamaClient()
 
 
+@lru_cache(maxsize=1)
+def get_whatsapp_client() -> WhatsAppClient:
+    """Proporciona una instancia singleton del cliente de WhatsApp."""
+    return WhatsAppClient()
+
+
 # --- Repositories ---
 
 
@@ -63,7 +61,11 @@ def get_idempotency_repo(
 
 
 @lru_cache(maxsize=1)
-def get_all_tools(db: AsyncIOMotorDatabase = Depends(get_db)) -> List[ToolInterface]:
+def get_all_tools(
+    db: AsyncIOMotorDatabase = Depends(get_db),
+    whatsapp_client: WhatsAppClient = Depends(get_whatsapp_client),
+    llm_client: OllamaClient = Depends(get_llm_client),
+) -> List[ToolInterface]:
     """
     Construye y devuelve una lista con todas las instancias de herramientas disponibles.
     Añadir una nueva herramienta es tan simple como añadirla a esta lista.
@@ -75,6 +77,7 @@ def get_all_tools(db: AsyncIOMotorDatabase = Depends(get_db)) -> List[ToolInterf
             search_engine_id=settings.google_search_engine_id,
         ),
         OdooTool(),
+        VisionTool(whatsapp_client=whatsapp_client, llm_client=llm_client),
     ]
 
 
@@ -111,13 +114,6 @@ def get_tool_specs(
     for tool in tools:
         all_specs.extend(tool.get_specs())
     return all_specs
-
-
-# --- external ---
-@lru_cache(maxsize=1)
-def get_whatsapp_client() -> WhatsAppClient:
-    """Proporciona una instancia singleton del cliente de WhatsApp."""
-    return WhatsAppClient()
 
 
 # --- Main Service ---

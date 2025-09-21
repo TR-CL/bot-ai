@@ -5,6 +5,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 import logging
 
 from app.tools.base import ToolInterface
+from ..utils.serializers import slim_parts
 
 DETAILS_SEARCH_TOOL_SPEC = {
     "type": "function",
@@ -125,7 +126,13 @@ class PartsTool(ToolInterface):
         self.log.debug({"event": "parts.by_oem", "query": q, "limit": limit})
         cur = self.col.find(q).limit(limit)
         results = [d async for d in cur]
-        self.log.info({"event": "parts.by_oem.result", "count": len(results)})
+        self.log.info(
+            {
+                "event": "parts.by_details.result",
+                "count": len(results),
+                "results_preview": slim_parts(results),
+            }
+        )
         return results
 
     async def _search_by_details(
@@ -175,5 +182,11 @@ class PartsTool(ToolInterface):
         self.log.info({"event": "parts.by_details.query", "query": str(q)})
         cur = self.col.find(q).sort("stocks.available", DESCENDING).limit(limit)
         results = [d async for d in cur]
-        self.log.info({"event": "parts.by_details.result", "count": len(results)})
+        self.log.info(
+            {
+                "event": "parts.by_details.result",
+                "count": len(results),
+                "results_preview": slim_parts(results),
+            }
+        )
         return results

@@ -27,7 +27,8 @@ class ToolExecutor:
             error_msg = f"Herramienta '{tool_name}' no encontrada."
             self.log.error(error_msg)
             return {
-                "id": call_id,
+                "role": "tool",
+                "tool_call_id": call_id,
                 "name": tool_name,
                 "content": json.dumps({"error": error_msg}),
             }
@@ -42,18 +43,32 @@ class ToolExecutor:
                 tool_name=tool_name, arguments=arguments, session_id=session_id
             )
 
+            content = ""
             if tool_name in self._SLIMMABLE_TOOLS:
-                result = slim_parts(result)
+                slimmed_results = slim_parts(result)
+                if not slimmed_results:
+                    content = (
+                        "No se encontraron repuestos que coincidan con la búsqueda."
+                    )
+                else:
+                    summary = f"Se encontraron {len(slimmed_results)} repuestos compatibles. Aquí están los detalles:"
+                    results_json = json.dumps(slimmed_results, default=json_default)
+                    content = f"{summary}\n{results_json}"
+            else:
+                # Para otras herramientas, el comportamiento no cambia.
+                content = json.dumps(result, default=json_default)
 
             return {
-                "id": call_id,
+                "role": "tool",
+                "tool_call_id": call_id,
                 "name": tool_name,
-                "content": json.dumps(result, default=json_default),
+                "content": content,
             }
         except Exception as e:
             self.log.exception({"event": "executor.error", "tool": tool_name})
             return {
-                "id": call_id,
+                "role": "tool",
+                "tool_call_id": call_id,
                 "name": tool_name,
                 "content": json.dumps({"error": str(e)}),
             }

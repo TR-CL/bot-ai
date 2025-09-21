@@ -32,7 +32,6 @@ def slim_parts(items: list[dict]) -> list[dict]:
         m0 = models[0] if isinstance(models, list) and models else {}
         rng = (m0.get("range") or {}) if isinstance(m0, dict) else {}
 
-        # We now sanitize each value before adding it to the final dict
         out.append(
             {
                 "product_id": _sanitize_value(d.get("product_id")),
@@ -42,12 +41,6 @@ def slim_parts(items: list[dict]) -> list[dict]:
                 "vehicle_model": _sanitize_value(m0.get("model")),
                 "year_start": _sanitize_value(rng.get("start")),
                 "year_end": _sanitize_value(rng.get("end")),
-                "stock": _sanitize_value(
-                    (d.get("stocks") or {}).get("available")
-                    if isinstance(d.get("stocks"), dict)
-                    else d.get("stock")
-                ),
-                "price": _sanitize_value(d.get("price") or d.get("prices")),
             }
         )
     return out

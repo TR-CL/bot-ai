@@ -418,32 +418,24 @@ class CorrelationIdMiddleware(BaseHTTPMiddleware):
 
 import logging
 from functools import lru_cache
-from typing import Any, Dict, List, Optional
-from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
+from typing import Any, Dict, List
+
 from fastapi import Depends
+from motor.motor_asyncio import AsyncIOMotorClient, AsyncIOMotorDatabase
 
+from app.agent.executor import ToolExecutor
 from app.agent.registry import ToolRegistry
-from app.decorators import logging
+from app.config import settings
 from app.external.whatsapp_client import WhatsAppClient
-
-from .config import settings
-from .llm.ollama_client import OllamaClient
-from .repositories.message_repo import MessageRepository
-from .repositories.idempotency_repo import IdempotencyRepository
-
-# Herramientas
+from app.llm.ollama_client import OllamaClient
+from app.repositories.idempotency_repo import IdempotencyRepository
+from app.repositories.message_repo import MessageRepository
+from app.services.whatsapp_service import WhatsAppService
 from app.tools.base import ToolInterface
-from app.tools.parts_tools import PartsTool
-from app.tools.google_search_tool import (
-    GoogleSearchTool,
-)
+from app.tools.google_search_tool import GoogleSearchTool
 from app.tools.odoo_tool import OdooTool
-
-# Arquitectura del Agente
-from .agent.executor import ToolExecutor
-
-# Servicios
-from .services.whatsapp_service import WhatsAppService
+from app.tools.parts_tools import PartsTool
+from app.tools.vision_tool import VisionTool
 
 
 @lru_cache(maxsize=1)
@@ -464,6 +456,12 @@ def get_llm_client() -> OllamaClient:
     return OllamaClient()
 
 
+@lru_cache(maxsize=1)
+def get_whatsapp_client() -> WhatsAppClient:
+    """Proporciona una instancia singleton del cliente de WhatsApp."""
+    return WhatsAppClient()
+
+
 # --- Repositories ---
 
 
@@ -481,7 +479,11 @@ def get_idempotency_repo(
 
 
 @lru_cache(maxsize=1)
-def get_all_tools(db: AsyncIOMotorDatabase = Depends(get_db)) -> List[ToolInterface]:
+def get_all_tools(
+    db: AsyncIOMotorDatabase = Depends(get_db),
+    whatsapp_client: WhatsAppClient = Depends(get_whatsapp_client),
+    llm_client: OllamaClient = Depends(get_llm_client),
+) -> List[ToolInterface]:
     """
     Construye y devuelve una lista con todas las instancias de herramientas disponibles.
     Añadir una nueva herramienta es tan simple como añadirla a esta lista.
@@ -493,6 +495,7 @@ def get_all_tools(db: AsyncIOMotorDatabase = Depends(get_db)) -> List[ToolInterf
             search_engine_id=settings.google_search_engine_id,
         ),
         OdooTool(),
+        VisionTool(whatsapp_client=whatsapp_client, llm_client=llm_client),
     ]
 
 
@@ -529,13 +532,6 @@ def get_tool_specs(
     for tool in tools:
         all_specs.extend(tool.get_specs())
     return all_specs
-
-
-# --- external ---
-@lru_cache(maxsize=1)
-def get_whatsapp_client() -> WhatsAppClient:
-    """Proporciona una instancia singleton del cliente de WhatsApp."""
-    return WhatsAppClient()
 
 
 # --- Main Service ---
@@ -681,6 +677,131 @@ class GoogleSearchTool(ToolInterface):
 
 --- FIN: app/tools/google_search_tool.py ---
 
+--- INICIO: app/tools/vision_tool.py ---
+
+import logging
+import base64
+from typing import Any, Dict, List, Optional
+
+import httpx
+
+from app.config import settings
+from app.external.whatsapp_client import WhatsAppClient
+from app.llm.ollama_client import OllamaClient
+from app.tools.base import ToolInterface
+
+VISION_TOOL_SPEC = {
+    "type": "function",
+    "function": {
+        "name": "analyze_part_image",
+        "description": "Analiza la imagen de un repuesto de auto para identificar la pieza, su marca y cualquier número de parte visible. Úsalo cuando el usuario envíe una imagen.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "media_id": {
+                    "type": "string",
+                    "description": "El ID del medio (imagen) proporcionado en el mensaje del usuario.",
+                },
+                "user_caption": {
+                    "type": "string",
+                    "description": "El texto o caption que el usuario escribió junto con la imagen.",
+                },
+            },
+            "required": ["media_id", "user_caption"],
+        },
+    },
+}
+
+
+class VisionTool(ToolInterface):
+    def __init__(self, whatsapp_client: WhatsAppClient, llm_client: OllamaClient):
+        self.whatsapp_client = whatsapp_client
+        self.llm_client = llm_client
+        self.log = logging.getLogger("app.tools.vision")
+
+    def get_specs(self) -> List[Dict[str, Any]]:
+        return [VISION_TOOL_SPEC]
+
+    async def _download_and_encode_image(self, media_id: str) -> Optional[str]:
+        """Orquesta la obtención de la URL, la descarga y la codificación a Base64."""
+        self.log.info(f"Iniciando descarga de imagen para media_id: {media_id}")
+
+        media_info = await self.whatsapp_client.get_media_url(media_id)
+        if not media_info or "url" not in media_info:
+            self.log.error(f"Fallo al obtener la URL del medio para el ID: {media_id}")
+            return None
+
+        image_url = media_info["url"]
+        self.log.info(f"URL de imagen obtenida: {image_url}")
+
+        headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
+
+        try:
+            async with httpx.AsyncClient() as client:
+                self.log.info(f"Descargando imagen desde {image_url[:100]}...")
+                response = await client.get(image_url, headers=headers)
+                response.raise_for_status()
+                image_bytes = response.content
+
+            self.log.info(
+                f"Imagen descargada exitosamente ({len(image_bytes)} bytes). Codificando a Base64..."
+            )
+            encoded_image = base64.b64encode(image_bytes).decode("utf-8")
+            self.log.info("Codificación a Base64 completada.")
+            return encoded_image
+
+        except httpx.HTTPStatusError as e:
+            self.log.error(
+                f"Error de estado HTTP al descargar la imagen: {e.response.status_code} - {e.response.text}",
+                exc_info=True,
+            )
+            return "Error al descargar la imagen: Código de estado inválido."
+        except Exception as e:
+            self.log.error(
+                f"Fallo al procesar la imagen desde la URL {image_url}: {e}",
+                exc_info=True,
+            )
+            return "Error al descargar o procesar la imagen."
+
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> str:
+        self.log.info(f"Dispatching VisionTool con argumentos: {arguments}")
+        if tool_name != "analyze_part_image":
+            self.log.error(
+                f"Intento de llamar a una herramienta desconocida: {tool_name}"
+            )
+            raise ValueError(f"Herramienta desconocida en VisionTool: {tool_name}")
+
+        media_id = arguments.get("media_id")
+        user_caption = arguments.get("user_caption", "")
+
+        if not media_id:
+            self.log.warning("Llamada a VisionTool sin media_id.")
+            return "Error: No se proporcionó un media_id para analizar."
+
+        image_b64 = await self._download_and_encode_image(media_id)
+        if not image_b64 or "Error" in image_b64:
+            self.log.error(
+                f"Fallo en _download_and_encode_image. Resultado: {image_b64}"
+            )
+
+            return (
+                image_b64
+                if image_b64 is not None
+                else "Error: No se pudo descargar o procesar la imagen."
+            )
+
+        self.log.info("Llamando al modelo de visión para analizar la imagen...")
+        analysis_result = await self.llm_client.analyze_image(image_b64, user_caption)
+        self.log.info(
+            f"Análisis de visión completado. Resultado: {analysis_result[:200]}..."
+        )
+        return analysis_result
+
+
+--- FIN: app/tools/vision_tool.py ---
+
 --- INICIO: app/tools/parts_tools.py ---
 
 import inspect
@@ -690,6 +811,7 @@ from motor.motor_asyncio import AsyncIOMotorDatabase
 import logging
 
 from app.tools.base import ToolInterface
+from ..utils.serializers import slim_parts
 
 DETAILS_SEARCH_TOOL_SPEC = {
     "type": "function",
@@ -810,7 +932,13 @@ class PartsTool(ToolInterface):
         self.log.debug({"event": "parts.by_oem", "query": q, "limit": limit})
         cur = self.col.find(q).limit(limit)
         results = [d async for d in cur]
-        self.log.info({"event": "parts.by_oem.result", "count": len(results)})
+        self.log.info(
+            {
+                "event": "parts.by_details.result",
+                "count": len(results),
+                "results_preview": slim_parts(results),
+            }
+        )
         return results
 
     async def _search_by_details(
@@ -860,7 +988,13 @@ class PartsTool(ToolInterface):
         self.log.info({"event": "parts.by_details.query", "query": str(q)})
         cur = self.col.find(q).sort("stocks.available", DESCENDING).limit(limit)
         results = [d async for d in cur]
-        self.log.info({"event": "parts.by_details.result", "count": len(results)})
+        self.log.info(
+            {
+                "event": "parts.by_details.result",
+                "count": len(results),
+                "results_preview": slim_parts(results),
+            }
+        )
         return results
 
 
@@ -990,7 +1124,7 @@ class ToolInterface(ABC):
 import json
 import re
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 import httpx
 from ..config import settings
 from ..utils.prompt_loader import get_fallback_prompt_template
@@ -1001,7 +1135,6 @@ class OllamaClient:
     def __init__(self):
         self.host = settings.ollama_host
         self.model = settings.ollama_model
-        # NUEVO: Referencia al modelo de visión
         self.vision_model = settings.ollama_vision_model
         self.tool_mode = settings.ollama_tool_mode
         self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
@@ -1042,10 +1175,10 @@ class OllamaClient:
         Devuelve una descripción en texto.
         """
         prompt_text = (
-            "You are an expert in auto parts. Analyze the following image to identify the part, "
-            "including any visible brand names, serial numbers, or part numbers (OEM). "
-            "Be precise and detailed in your description. "
-            f"The user's original query was: '{user_prompt}'"
+            "Eres un experto identificando repuestos de autos. Analiza la imagen."
+            "Responde ÚNICAMENTE con el nombre del repuesto, por ejemplo: 'bujía', 'filtro de aire',"
+            "NO añadas frases introductorias como 'la imagen muestra' o 'el repuesto es'. Sé directo."
+            f"Contexto del usuario: '{user_prompt}'"
         )
 
         payload = {
@@ -1054,6 +1187,7 @@ class OllamaClient:
                 {"role": "user", "content": prompt_text, "images": [image_b64]}
             ],
             "stream": False,
+            "options": {"temperature": 0.1},
         }
 
         self.log.debug({"event": "ollama.vision_request", "model": self.vision_model})
@@ -1319,22 +1453,38 @@ from ..schemas.whatsapp import WhatsAppMessage
 def idempotency_check(func):
     """
     Decorator to prevent processing duplicate incoming messages.
-    Adapted to receive the Pydantic model directly.
+    It now handles both text and image messages to generate a unique fingerprint.
     """
 
     @wraps(func)
     async def wrapper(self, msg: WhatsAppMessage, *args, **kwargs):
         session_id = msg.from_number
-        body = msg.text.body.strip()
+        content_for_fingerprint = ""
 
-        fingerprint = self.idempotency_repo.create_fingerprint(session_id, body)
+        # Lógica para manejar diferentes tipos de mensaje
+        if msg.type == "text" and msg.text:
+            content_for_fingerprint = msg.text.body.strip()
+        elif msg.type == "image" and msg.image:
+            # El ID de la imagen es único y perfecto para la idempotencia
+            content_for_fingerprint = msg.image.id
+
+        # Si no hay contenido para generar la huella, no podemos continuar
+        if not content_for_fingerprint:
+            logging.getLogger("app.decorators").warning(
+                f"Could not generate fingerprint for message type '{msg.type}'. Ignoring."
+            )
+            return
+
+        fingerprint = self.idempotency_repo.create_fingerprint(
+            session_id, content_for_fingerprint
+        )
         is_new = await self.idempotency_repo.check_and_set(fingerprint)
 
         if not is_new:
             logging.getLogger("app.decorators").warning(
                 f"Duplicate fingerprint detected: {fingerprint}. Ignoring."
             )
-            return {"ok": True, "reply": {"status": "ignored_duplicate_content"}}
+            return
 
         return await func(self, msg, *args, **kwargs)
 
@@ -1388,7 +1538,6 @@ def slim_parts(items: list[dict]) -> list[dict]:
         m0 = models[0] if isinstance(models, list) and models else {}
         rng = (m0.get("range") or {}) if isinstance(m0, dict) else {}
 
-        # We now sanitize each value before adding it to the final dict
         out.append(
             {
                 "product_id": _sanitize_value(d.get("product_id")),
@@ -1398,12 +1547,6 @@ def slim_parts(items: list[dict]) -> list[dict]:
                 "vehicle_model": _sanitize_value(m0.get("model")),
                 "year_start": _sanitize_value(rng.get("start")),
                 "year_end": _sanitize_value(rng.get("end")),
-                "stock": _sanitize_value(
-                    (d.get("stocks") or {}).get("available")
-                    if isinstance(d.get("stocks"), dict)
-                    else d.get("stock")
-                ),
-                "price": _sanitize_value(d.get("price") or d.get("prices")),
             }
         )
     return out
@@ -1658,21 +1801,22 @@ class WhatsAppText(BaseModel):
 class WhatsAppImage(BaseModel):
     id: str
     mime_type: Optional[str] = None
+    caption: Optional[str] = None
 
 
 class WhatsAppMessage(BaseModel):
     id: str
-    from_number: str = Field(..., alias="from")  # More idiomatic Pydantic
+    from_number: str = Field(..., alias="from")
     timestamp: Optional[str] = None
     type: Literal["text", "image", "unsupported"] = "unsupported"
-    text: WhatsAppText
-    image: Optional[WhatsAppImage] = None  # NUEVO
+    text: Optional[WhatsAppText] = None
+    image: Optional[WhatsAppImage] = None
 
 
 class WhatsAppValue(BaseModel):
     messaging_product: Literal["whatsapp"] = "whatsapp"
     contacts: Optional[list] = None
-    messages: List[WhatsAppMessage]
+    messages: Optional[List[WhatsAppMessage]] = None
 
 
 class WhatsAppChange(BaseModel):
@@ -1883,7 +2027,6 @@ class WhatsAppClient:
     """
 
     def __init__(self):
-        # La URL base ahora es para la API de Graph en general
         self.base_api_url = "https://graph.facebook.com/v20.0"
         self.messages_url = (
             f"{self.base_api_url}/{settings.whatsapp_phone_number_id}/messages"
@@ -2130,14 +2273,10 @@ class OdooService(BaseService):
 
 import logging
 import re
-import base64
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List
 
-import httpx
 from pydantic import ValidationError
 
-from app.config import settings
-from app.external.whatsapp_client import WhatsAppClient
 from app.llm.ollama_client import OllamaClient
 from app.repositories.idempotency_repo import IdempotencyRepository
 from app.schemas.whatsapp import WhatsAppMessage, WhatsAppWebhook
@@ -2145,6 +2284,7 @@ from ..repositories.message_repo import MessageRepository
 from ..agent.executor import ToolExecutor
 from ..utils.prompt_loader import get_system_prompt
 from ..decorators import idempotency_check
+from ..external.whatsapp_client import WhatsAppClient
 
 
 class WhatsAppService:
@@ -2168,103 +2308,53 @@ class WhatsAppService:
         self.log = logging.getLogger("app.services.whatsapp")
         self.trace_log = logging.getLogger("app.agent.trace")
 
-    async def _download_and_encode_image(self, media_id: str) -> Optional[str]:
-        """
-        NUEVO: Orquesta la obtención de la URL, la descarga y la codificación a Base64.
-        """
-        media_info = await self.whatsapp_client.get_media_url(media_id)
-        if not media_info or "url" not in media_info:
-            self.log.error(f"Failed to get media URL for ID: {media_id}")
-            return None
-
-        image_url = media_info["url"]
-        headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
-
-        try:
-            async with httpx.AsyncClient() as client:
-                response = await client.get(image_url, headers=headers)
-                response.raise_for_status()
-                image_bytes = response.content
-
-            # Validar el tipo de contenido si es posible (ej. 'image/jpeg')
-            content_type = response.headers.get("content-type", "").lower()
-            if not content_type.startswith("image/"):
-                self.log.warning(f"Downloaded content is not an image: {content_type}")
-                return None
-
-            return base64.b64encode(image_bytes).decode("utf-8")
-        except httpx.HTTPStatusError as e:
-            self.log.error(f"HTTP error downloading image: {e}", exc_info=True)
-            return None
-        except Exception as e:
-            self.log.error(
-                f"Failed to process image from URL {image_url}: {e}", exc_info=True
-            )
-            return None
-
     def _clean_response(self, text: str) -> str:
         cleaned_text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
         return cleaned_text.strip()
 
     async def process_webhook_payload(self, payload: Dict[str, Any]):
-        self.log.info(
-            {
-                "event": "webhook.background_processing.start",
-                "payload_snippet": str(payload)[:200],
-            }
-        )
         try:
-            # Validación con Pydantic para asegurar la estructura
-            data = WhatsAppWebhook.model_validate(payload)
-            change = data.entry[0].changes[0]
-
-            if not change.value.messages:
-                self.log.info(
-                    "Payload ignorado: No es un mensaje de usuario (probablemente un estado)."
-                )
+            value = (
+                payload.get("entry", [{}])[0].get("changes", [{}])[0].get("value", {})
+            )
+            if "messages" not in value:
+                self.log.info("Payload ignorado: No es un mensaje de usuario.")
                 return
 
-            first_msg: WhatsAppMessage = change.value.messages[0]
+            data = WhatsAppWebhook.model_validate(payload)
+            msg = data.entry[0].changes[0].value.messages[0]
 
-            # Permitimos mensajes de texto e imagen
-            if first_msg.type not in ["text", "image"]:
-                self.log.info(f"Mensaje de tipo '{first_msg.type}' ignorado.")
-                # Opcional: enviar un mensaje de "no soportado"
+            if msg.type not in ["text", "image"]:
                 await self.whatsapp_client.send_text_message(
-                    to_phone_number=first_msg.from_number,
+                    to_phone_number=msg.from_number,
                     text="Lo siento, solo puedo procesar mensajes de texto e imágenes.",
                 )
                 return
 
-            await self.handle_incoming_message(first_msg)
-
+            await self.handle_incoming_message(msg)
         except ValidationError as e:
             self.log.warning(f"Payload de WhatsApp inválido: {e}")
         except Exception as e:
-            self.log.error(
-                f"Error procesando el payload en segundo plano: {e}", exc_info=True
-            )
+            self.log.error(f"Error procesando payload: {e}", exc_info=True)
 
     @idempotency_check
     async def handle_incoming_message(self, message: WhatsAppMessage):
         session_id = message.from_number
-        user_content = message.text.body if message.text else ""
+        user_content = ""
 
-        # --- Lógica Multimodal ---
-        image_analysis_result = None
-        if message.type == "image" and message.image:
-            self.log.info(f"Processing image message from {session_id}")
-            image_b64 = await self._download_and_encode_image(message.image.id)
-            if image_b64:
-                image_analysis_result = await self.llm.analyze_image(
-                    image_b64, user_content
-                )
-                user_content = image_analysis_result
-            else:
-                user_content = "Error: No se pudo procesar la imagen enviada."
+        if message.type == "text" and message.text:
+            user_content = message.text.body
+        elif message.type == "image" and message.image:
+            caption = message.image.caption or "sin texto"
+            media_id = message.image.id
+            user_content = (
+                f"El cliente ha enviado una imagen (media_id: '{media_id}').\n"
+                f"El texto que la acompaña es: '{caption}'.\n"
+                "Debes usar la herramienta 'analyze_part_image' para entender la imagen."
+            )
 
         if not user_content.strip():
-            self.log.warning("User content is empty, skipping agent.")
+            self.log.warning("Contenido de usuario vacío, saltando agente.")
             return
 
         self.log.info(
@@ -2273,20 +2363,16 @@ class WhatsAppService:
         await self.msg_repo.append_message(session_id, "user", user_content)
 
         history_docs = await self.msg_repo.get_thread(session_id, limit=20)
+
+        # Siempre empezamos con el system prompt.
         messages = [{"role": "system", "content": get_system_prompt()}]
-        for doc in history_docs:
-            if doc["role"] in [
-                "user",
-                "assistant",
-                "tool",
-            ]:
-                messages.append(
-                    {
-                        k: v
-                        for k, v in doc.items()
-                        if k in ["role", "content", "tool_calls"]
-                    }
-                )
+
+        # Reconstruimos el historial a partir de la BD, pero solo con mensajes de usuario y asistente.
+        messages.extend(
+            {"role": doc["role"], "content": doc["content"]}
+            for doc in history_docs
+            if doc["role"] in ["user", "assistant"]
+        )
 
         final_message = "No pude procesar tu solicitud. Un ejecutivo te contactará."
         for turn in range(self.MAX_TURNS):
@@ -2297,41 +2383,43 @@ class WhatsAppService:
                 messages, self.tool_specs
             )
 
-            # Guardamos el pensamiento del asistente
-            assistant_message = {"role": "assistant", "content": response_content}
-            if tool_calls:
-                assistant_message["tool_calls"] = tool_calls
-            messages.append(assistant_message)
-
             if not tool_calls:
+                self.trace_log.info("Plan: No tool calls. Responding to user.")
                 final_message = response_content
                 break
 
+            self.trace_log.info(
+                f"Plan: Execute tools -> {[tc['function']['name'] for tc in tool_calls]}"
+            )
+
             tool_results = await self.executor.execute_calls(tool_calls, session_id)
 
-            # Añadimos los resultados de las herramientas al historial
-            for result in tool_results:
-                messages.append(
-                    {
-                        "role": "tool",
-                        "tool_call_id": result["id"],
-                        "name": result["name"],
-                        "content": result["content"],
-                    }
+            # --- ¡CAMBIO CLAVE! SIMPLIFICACIÓN DEL HISTORIAL ---
+            # En lugar de añadir los complejos objetos 'tool' y 'assistant' con 'tool_calls',
+            # añadimos un único mensaje de 'assistant' que resume la acción y el resultado.
+            # Esto es mucho más fácil de interpretar para los LLMs locales.
+
+            summary_of_actions = (
+                f"Realicé las siguientes búsquedas y obtuve estos resultados:\n"
+            )
+            for res in tool_results:
+                summary_of_actions += (
+                    f"- Herramienta '{res['name']}': {res['content']}\n"
                 )
+
+            # Añadimos este resumen al historial como si fuera el pensamiento del asistente.
+            messages.append({"role": "assistant", "content": summary_of_actions})
+
         else:
             final_message = "He realizado varios pasos sin llegar a una conclusión."
-            self.trace_log.warning("Agent finished due to max turns.")
 
         cleaned_final_message = self._clean_response(final_message)
         if not cleaned_final_message:
-            self.log.warning(
-                "La respuesta final del LLM quedó vacía. Enviando mensaje de fallback."
-            )
             cleaned_final_message = (
                 "No estoy seguro de cómo responder. Un agente te contactará."
             )
 
+        # Guardamos solo la respuesta final y limpia.
         await self.msg_repo.append_message(
             session_id, "assistant", cleaned_final_message
         )

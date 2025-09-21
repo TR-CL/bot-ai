@@ -13,7 +13,6 @@ class WhatsAppClient:
     """
 
     def __init__(self):
-        # La URL base ahora es para la API de Graph en general
         self.base_api_url = "https://graph.facebook.com/v20.0"
         self.messages_url = (
             f"{self.base_api_url}/{settings.whatsapp_phone_number_id}/messages"

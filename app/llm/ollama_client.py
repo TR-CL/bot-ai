@@ -1,7 +1,7 @@
 import json
 import re
 import logging
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Tuple
 import httpx
 from ..config import settings
 from ..utils.prompt_loader import get_fallback_prompt_template
@@ -12,7 +12,6 @@ class OllamaClient:
     def __init__(self):
         self.host = settings.ollama_host
         self.model = settings.ollama_model
-        # NUEVO: Referencia al modelo de visión
         self.vision_model = settings.ollama_vision_model
         self.tool_mode = settings.ollama_tool_mode
         self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
@@ -53,10 +52,10 @@ class OllamaClient:
         Devuelve una descripción en texto.
         """
         prompt_text = (
-            "You are an expert in auto parts. Analyze the following image to identify the part, "
-            "including any visible brand names, serial numbers, or part numbers (OEM). "
-            "Be precise and detailed in your description. "
-            f"The user's original query was: '{user_prompt}'"
+            "Eres un experto identificando repuestos de autos. Analiza la imagen."
+            "Responde ÚNICAMENTE con el nombre del repuesto, por ejemplo: 'bujía', 'filtro de aire',"
+            "NO añadas frases introductorias como 'la imagen muestra' o 'el repuesto es'. Sé directo."
+            f"Contexto del usuario: '{user_prompt}'"
         )
 
         payload = {
@@ -65,6 +64,7 @@ class OllamaClient:
                 {"role": "user", "content": prompt_text, "images": [image_b64]}
             ],
             "stream": False,
+            "options": {"temperature": 0.1},
         }
 
         self.log.debug({"event": "ollama.vision_request", "model": self.vision_model})
