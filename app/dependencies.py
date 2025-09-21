@@ -6,6 +6,7 @@ from fastapi import Depends
 
 from app.agent.registry import ToolRegistry
 from app.decorators import logging
+from app.external.whatsapp_client import WhatsAppClient
 
 from .config import settings
 from .llm.ollama_client import OllamaClient
@@ -112,6 +113,13 @@ def get_tool_specs(
     return all_specs
 
 
+# --- external ---
+@lru_cache(maxsize=1)
+def get_whatsapp_client() -> WhatsAppClient:
+    """Proporciona una instancia singleton del cliente de WhatsApp."""
+    return WhatsAppClient()
+
+
 # --- Main Service ---
 
 
@@ -121,6 +129,7 @@ def get_whatsapp_service(
     llm_client: OllamaClient = Depends(get_llm_client),
     tool_executor: ToolExecutor = Depends(get_tool_executor),
     tool_specs: list = Depends(get_tool_specs),
+    whatsapp_client: WhatsAppClient = Depends(get_whatsapp_client),
 ) -> WhatsAppService:
     return WhatsAppService(
         msg_repo=msg_repo,
@@ -128,4 +137,5 @@ def get_whatsapp_service(
         llm_client=llm_client,
         tool_executor=tool_executor,
         tool_specs=tool_specs,
+        whatsapp_client=whatsapp_client,
     )

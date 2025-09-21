@@ -116,33 +116,48 @@ from pydantic_settings import BaseSettings
 class Settings(BaseSettings):
 
     stage: Literal["dev", "prd"] = "dev"
-    odoo_simulation_mode: bool = True
 
     log_file_path: str = "app.log"
 
     message_ttl_seconds: int = 60 * 60 * 24 * 30
 
-    app_port: int = 8080
+    app_port: int = 8000
     app_log_level: str = "info"
 
+    bot_name: str = "TuRepuestero"
+    prompts_path: str = "app/prompts.json"
+
+    # MongoDB settings
     mongo_uri: str = "mongodb://localhost:27017"
     mongo_db: str = "whatsapp_bot"
 
+    # ollama / LLM settings
     ollama_host: str = "http://localhost:11434"
     ollama_model: str = "llama3.1:8b-instruct-q4_K_M"
     ollama_tool_mode: Literal["native", "fallback"] = "native"
-
-    bot_name: str = "TuRepuestero"
-
-    prompts_path: str = "app/prompts.json"
+    ollama_vision_model: str = "qwen2:7b-chat-v1.5-q4_K_M"
 
     llm_provider: str = "ollama"
     llm_concurrency: int = 8  # máx. llamadas LLM simultáneas
     llm_request_timeout_seconds: int = 300
     llm_semaphore_acquire_ms: int = 200  # cuánto espero para entrar a la cola
 
+    # Google Custom Search settings
     google_api_key: str = ""
     google_search_engine_id: str = ""
+
+    # WhatsApp settings
+    whatsapp_verify_token: str = ""
+    whatsapp_access_token: str = ""
+    whatsapp_phone_number_id: str = ""
+    whatsapp_simulation_mode: bool = True
+
+    # Odoo settings
+    odoo_url: Optional[str] = None
+    odoo_db: Optional[str] = None
+    odoo_username: Optional[str] = None
+    odoo_password: Optional[str] = None
+    odoo_simulation_mode: bool = True
 
     class Config:
         env_file = ".env"
@@ -272,19 +287,25 @@ session_id_var: ContextVar[Optional[str]] = ContextVar("session_id", default=Non
 --- INICIO: app/main.py ---
 
 import logging
-from fastapi import FastAPI, Request, Depends, HTTPException
-from fastapi.responses import JSONResponse
+from fastapi import (
+    FastAPI,
+    Request,
+    Depends,
+    HTTPException,
+    Response,
+    status,
+    Query,
+    BackgroundTasks,
+)
 
-from app import db
-
-from .schemas.whatsapp import WhatsAppWebhook, WhatsAppMessage
+from .config import settings
 from .services.whatsapp_service import WhatsAppService
 from .logging_config import setup_logging
 from .dependencies import get_db, get_whatsapp_service
-from .middleware import CorrelationIdMiddleware  # Importamos el middleware
+from .middleware import CorrelationIdMiddleware
 
 setup_logging()
-log = logging.getLogger("app.main")  # Logger para el main
+log = logging.getLogger("app.main")
 
 app = FastAPI(title="WhatsApp Bot (Local MVP)")
 
@@ -294,6 +315,7 @@ app.add_middleware(CorrelationIdMiddleware)
 @app.on_event("startup")
 async def startup_event():
     # Limpiar base de datos para pruebas.
+    # Limpia todos los datos al iniciar la aplicacion. Para evitar historial basura.
     db = get_db()
 
     await db["messages"].delete_many({})
@@ -307,36 +329,49 @@ async def health():
     return {"status": "ok"}
 
 
-@app.post("/webhook/whatsapp")
-async def whatsapp_webhook(
-    request: Request, service: WhatsAppService = Depends(get_whatsapp_service)
+# --- Endpoints de Webhook para WhatsApp ---
+
+
+@app.get("/webhook")
+def verify_webhook(
+    mode: str = Query(..., alias="hub.mode"),
+    token: str = Query(..., alias="hub.verify_token"),
+    challenge: str = Query(..., alias="hub.challenge"),
 ):
-    payload = await request.json()
-    log.info({"event": "webhook.received", "payload": payload})
-
-    try:
-        data = WhatsAppWebhook.model_validate(payload)
-
-        if not (
-            data.entry
-            and data.entry[0].changes
-            and data.entry[0].changes[0].value.messages
-        ):
-            log.warning({"event": "webhook.invalid_structure", "payload": payload})
-            raise HTTPException(
-                status_code=400, detail="Estructura de webhook inválida o sin mensajes."
-            )
-
-        first_msg: WhatsAppMessage = data.entry[0].changes[0].value.messages[0]
-
-        result = await service.handle_incoming_message(first_msg)
-        return JSONResponse(result)
-
-    except Exception as e:
-        log.error(f"Error procesando el webhook: {e}", exc_info=True)
+    """
+    Endpoint para la verificación inicial del webhook de Meta.
+    Responde al challenge si el token de verificación es correcto.
+    """
+    if mode == "subscribe" and token == settings.whatsapp_verify_token:
+        log.info("VERIFY_WEBHOOK: Verificación exitosa.")
+        return Response(content=challenge, status_code=status.HTTP_200_OK)
+    else:
+        log.warning(f"VERIFY_WEBHOOK: Falló la verificación. Token recibido: '{token}'")
         raise HTTPException(
-            status_code=422, detail=f"Error al procesar el payload: {e}"
+            status_code=status.HTTP_403_FORBIDDEN,
+            detail="Token de verificación inválido.",
         )
+
+
+@app.post("/webhook")
+async def whatsapp_webhook(
+    request: Request,
+    background_tasks: BackgroundTasks,
+    service: WhatsAppService = Depends(get_whatsapp_service),
+):
+    """
+    Endpoint que recibe los mensajes de WhatsApp.
+    Responde inmediatamente con 200 OK y procesa el mensaje en segundo plano.
+    """
+    payload = await request.json()
+    log.info({"event": "webhook.received", "payload_snippet": str(payload)[:250]})
+
+    # Añadimos la tarea de procesamiento a la cola de fondo.
+    # Esto libera el hilo principal para responder a WhatsApp inmediatamente.
+    background_tasks.add_task(service.process_webhook_payload, payload)
+
+    # Respondemos 200 OK para confirmar la recepción.
+    return Response(status_code=status.HTTP_200_OK)
 
 
 --- FIN: app/main.py ---
@@ -389,6 +424,7 @@ from fastapi import Depends
 
 from app.agent.registry import ToolRegistry
 from app.decorators import logging
+from app.external.whatsapp_client import WhatsAppClient
 
 from .config import settings
 from .llm.ollama_client import OllamaClient
@@ -495,6 +531,13 @@ def get_tool_specs(
     return all_specs
 
 
+# --- external ---
+@lru_cache(maxsize=1)
+def get_whatsapp_client() -> WhatsAppClient:
+    """Proporciona una instancia singleton del cliente de WhatsApp."""
+    return WhatsAppClient()
+
+
 # --- Main Service ---
 
 
@@ -504,6 +547,7 @@ def get_whatsapp_service(
     llm_client: OllamaClient = Depends(get_llm_client),
     tool_executor: ToolExecutor = Depends(get_tool_executor),
     tool_specs: list = Depends(get_tool_specs),
+    whatsapp_client: WhatsAppClient = Depends(get_whatsapp_client),
 ) -> WhatsAppService:
     return WhatsAppService(
         msg_repo=msg_repo,
@@ -511,6 +555,7 @@ def get_whatsapp_service(
         llm_client=llm_client,
         tool_executor=tool_executor,
         tool_specs=tool_specs,
+        whatsapp_client=whatsapp_client,
     )
 
 
@@ -626,7 +671,9 @@ class GoogleSearchTool(ToolInterface):
             self.log.error(f"Error inesperado en Google Search: {e}", exc_info=True)
             return [{"error": "Error inesperado durante la búsqueda en Google."}]
 
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]):
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         if tool_name == "search_google_for_oem":
             return await self.search(**arguments)
         raise ValueError(f"Herramienta no encontrada en GoogleSearchTool: {tool_name}")
@@ -735,7 +782,9 @@ class PartsTool(ToolInterface):
     def _mk_regex(val: Optional[str]) -> Optional[Dict[str, Any]]:
         return {"$regex": val, "$options": "i"} if val else None
 
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         """
         El dispatcher ahora dirige a la función correcta de forma explícita,
         lo que es más claro que usar `inspect`.
@@ -820,7 +869,7 @@ class PartsTool(ToolInterface):
 --- INICIO: app/tools/odoo_tool.py ---
 
 import logging
-from typing import Any, Dict, List
+from typing import Any, Dict
 
 from app.tools.base import ToolInterface
 from ..services.odoo_service import OdooService
@@ -831,7 +880,7 @@ ASSISTANCE_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "request_human_assistance",
-        "description": "Usa esta herramienta como ÚLTIMO RECURSO para pedir ayuda a un vendedor humano cuando no encuentres un repuesto en el inventario o en Google.",
+        "description": "Úsalo como ÚLTIMO RECURSO si no encuentras un repuesto tras haber intentado al menos una búsqueda. Escala la conversación a un vendedor humano.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -839,50 +888,38 @@ ASSISTANCE_TOOL_SPEC = {
                     "type": "string",
                     "description": "La pregunta o consulta original y completa del cliente.",
                 },
-                "customer_phone": {
-                    "type": "string",
-                    "description": "El número de teléfono del cliente (WhatsApp ID).",
-                },
                 "chat_summary": {
                     "type": "string",
-                    "description": "Un resumen breve de la conversación y lo que ya se ha intentado (ej: 'Se buscó por OEM 12345 sin éxito').",
+                    "description": "Un resumen muy breve de la conversación y lo que ya se ha intentado (ej: 'Se buscó por OEM 12345 sin éxito').",
                 },
             },
-            "required": ["customer_query", "customer_phone", "chat_summary"],
+            "required": ["customer_query", "chat_summary"],
         },
     },
 }
 
-# --- NUEVA ESPECIFICACIÓN: Crear Cotización ---
 QUOTATION_TOOL_SPEC = {
     "type": "function",
     "function": {
         "name": "create_draft_quotation",
-        "description": "Usa esta herramienta para crear una cotización formal para el cliente con los productos que ha solicitado después de una búsqueda exitosa.",
+        "description": "Úsalo DESPUÉS de una búsqueda exitosa, cuando el cliente confirma qué repuesto(s) le interesan para generar una cotización.",
         "parameters": {
             "type": "object",
             "properties": {
-                "customer_phone": {
-                    "type": "string",
-                    "description": "El número de teléfono del cliente (WhatsApp ID).",
-                },
                 "products": {
                     "type": "array",
-                    "description": "Una lista de los productos a cotizar. Cada producto debe ser un diccionario.",
+                    "description": "Una lista de los productos a cotizar. Debes incluir 'product_id' y 'description' de los resultados de búsqueda.",
                     "items": {
                         "type": "object",
                         "properties": {
-                            "product_id": {
-                                "type": "string",
-                                "description": "El SKU o identificador único del producto encontrado en la base de datos.",
-                            },
-                            "quantity": {"type": "integer", "default": 1},
+                            "product_id": {"type": "string"},
+                            "description": {"type": "string"},
                         },
-                        "required": ["product_id"],
+                        "required": ["product_id", "description"],
                     },
-                },
+                }
             },
-            "required": ["customer_phone", "products"],
+            "required": ["products"],
         },
     },
 }
@@ -890,30 +927,26 @@ QUOTATION_TOOL_SPEC = {
 
 class OdooTool(ToolInterface):
     def __init__(self):
-        # La herramienta ahora depende del servicio, que contiene toda la lógica.
         self.service = OdooService()
 
     def get_specs(self) -> list[Dict[str, Any]]:
-        # Expone ambas especificaciones al LLM.
         return [ASSISTANCE_TOOL_SPEC, QUOTATION_TOOL_SPEC]
 
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]):
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Dict[str, Any]:
         """
-        El dispatcher ahora es más simple. Solo valida y pasa la llamada
-        al método de servicio correspondiente.
+        Punto de entrada único que ahora recibe el session_id para
+        inyectarlo automáticamente en las llamadas que lo necesiten.
         """
         log.info(f"Dispatching OdooTool call: {tool_name}")
 
-        # Validar customer_phone en ambos casos para evitar errores.
-        if "customer_phone" not in arguments or not arguments["customer_phone"]:
-            msg = "customer_phone no fue proporcionado por el LLM en la llamada a Odoo."
-            log.warning(msg)
-            return {"success": False, "error": msg}
-
         if tool_name == "request_human_assistance":
+            arguments["customer_phone"] = session_id
             return await self.service.create_opportunity_for_assistance(**arguments)
 
         if tool_name == "create_draft_quotation":
+            arguments["customer_phone"] = session_id
             return await self.service.create_quotation(**arguments)
 
         raise ValueError(f"Herramienta no encontrada en OdooTool: {tool_name}")
@@ -941,7 +974,9 @@ class ToolInterface(ABC):
         pass
 
     @abstractmethod
-    async def dispatch(self, tool_name: str, arguments: Dict[str, Any]) -> Any:
+    async def dispatch(
+        self, tool_name: str, arguments: Dict[str, Any], session_id: str
+    ) -> Any:
         """
         Punto de entrada único para ejecutar la lógica de la herramienta.
         """
@@ -955,16 +990,19 @@ class ToolInterface(ABC):
 import json
 import re
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from ..config import settings
 from ..utils.prompt_loader import get_fallback_prompt_template
+from ..decorators import retry_on_exception
 
 
 class OllamaClient:
     def __init__(self):
         self.host = settings.ollama_host
         self.model = settings.ollama_model
+        # NUEVO: Referencia al modelo de visión
+        self.vision_model = settings.ollama_vision_model
         self.tool_mode = settings.ollama_tool_mode
         self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
         self.log = logging.getLogger("app.llm.ollama")
@@ -995,12 +1033,63 @@ class OllamaClient:
 
         return []
 
+    @retry_on_exception(
+        max_retries=2, delay=2, exception_to_catch=httpx.TimeoutException
+    )
+    async def analyze_image(self, image_b64: str, user_prompt: str) -> str:
+        """
+        NUEVO: Llama al modelo de visión (LVLM) para analizar una imagen.
+        Devuelve una descripción en texto.
+        """
+        prompt_text = (
+            "You are an expert in auto parts. Analyze the following image to identify the part, "
+            "including any visible brand names, serial numbers, or part numbers (OEM). "
+            "Be precise and detailed in your description. "
+            f"The user's original query was: '{user_prompt}'"
+        )
+
+        payload = {
+            "model": self.vision_model,
+            "messages": [
+                {"role": "user", "content": prompt_text, "images": [image_b64]}
+            ],
+            "stream": False,
+        }
+
+        self.log.debug({"event": "ollama.vision_request", "model": self.vision_model})
+
+        try:
+            r = await self._http.post(f"{self.host}/api/chat", json=payload)
+            r.raise_for_status()
+            response_data = r.json()
+
+            content = response_data.get("message", {}).get("content", "")
+            self.log.info(
+                {"event": "ollama.vision_response", "content_snippet": content[:100]}
+            )
+            return content
+
+        except httpx.HTTPStatusError as e:
+            self.log.error(f"Ollama vision API error: {e.response.text}", exc_info=True)
+            return "Error: No se pudo analizar la imagen."
+        except Exception as e:
+            self.log.error(
+                f"Unexpected error in Ollama vision client: {e}", exc_info=True
+            )
+            raise
+
+    @retry_on_exception(
+        max_retries=2, delay=2, exception_to_catch=httpx.TimeoutException
+    )
     async def chat_and_plan(
-        self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
     ) -> Tuple[str, List[Dict[str, Any]]]:
         """
-        Realiza una única llamada al LLM. Devuelve tanto la respuesta en texto
-        (para el usuario) como las llamadas a herramientas planificadas (para el agente).
+        Realiza una única llamada al LLM de texto. Devuelve tanto la respuesta en texto
+        como las llamadas a herramientas planificadas.
+        (El parámetro 'images' se ha movido al método específico 'analyze_image')
         """
         payload = {
             "model": self.model,
@@ -1010,7 +1099,7 @@ class OllamaClient:
 
         if self.tool_mode == "native":
             payload["tools"] = tools
-        else:  # Modo Fallback
+        else:
             system_prompt = messages[0].get("content", "")
             tools_spec_str = json.dumps(tools, indent=2)
             fallback_template = get_fallback_prompt_template()
@@ -1022,7 +1111,9 @@ class OllamaClient:
         self.log.debug(
             {
                 "event": "ollama.request_payload",
-                "payload": json.dumps(payload, ensure_ascii=False, indent=2),
+                "payload_snippet": json.dumps(payload, ensure_ascii=False, indent=2)[
+                    :500
+                ],
             }
         )
 
@@ -1057,6 +1148,9 @@ class OllamaClient:
                 "Hubo un error de comunicación con el asistente. Por favor, intenta más tarde.",
                 [],
             )
+        except httpx.TimeoutException as e:
+            self.log.error(f"Ollama request timed out: {e}", exc_info=True)
+            raise
         except Exception as e:
             self.log.error(f"Unexpected error in Ollama client: {e}", exc_info=True)
             return "Ocurrió un error inesperado. El problema ha sido registrado.", []
@@ -1496,7 +1590,9 @@ class ToolExecutor:
         self.registry = registry
         self.log = logging.getLogger("app.agent.executor")
 
-    async def _execute_one(self, tool_call: Dict[str, Any]) -> Dict[str, Any]:
+    async def _execute_one(
+        self, tool_call: Dict[str, Any], session_id: str
+    ) -> Dict[str, Any]:
         """Ejecuta una única llamada a herramienta y formatea el resultado."""
         func_details = tool_call.get("function", {})
         tool_name = func_details.get("name")
@@ -1518,9 +1614,10 @@ class ToolExecutor:
         )
 
         try:
-            result = await tool_function(tool_name=tool_name, arguments=arguments)
+            result = await tool_function(
+                tool_name=tool_name, arguments=arguments, session_id=session_id
+            )
 
-            # Simplificar resultados de búsqueda de piezas antes de devolverlos
             if tool_name in self._SLIMMABLE_TOOLS:
                 result = slim_parts(result)
 
@@ -1538,10 +1635,10 @@ class ToolExecutor:
             }
 
     async def execute_calls(
-        self, tool_calls: List[Dict[str, Any]]
+        self, tool_calls: List[Dict[str, Any]], session_id: str
     ) -> List[Dict[str, Any]]:
         """Ejecuta una lista de llamadas a herramientas en paralelo."""
-        tasks = [self._execute_one(call) for call in tool_calls]
+        tasks = [self._execute_one(call, session_id) for call in tool_calls]
         results = await asyncio.gather(*tasks)
         return results
 
@@ -1558,12 +1655,18 @@ class WhatsAppText(BaseModel):
     body: str
 
 
+class WhatsAppImage(BaseModel):
+    id: str
+    mime_type: Optional[str] = None
+
+
 class WhatsAppMessage(BaseModel):
     id: str
     from_number: str = Field(..., alias="from")  # More idiomatic Pydantic
     timestamp: Optional[str] = None
-    type: Literal["text"] = "text"
+    type: Literal["text", "image", "unsupported"] = "unsupported"
     text: WhatsAppText
+    image: Optional[WhatsAppImage] = None  # NUEVO
 
 
 class WhatsAppValue(BaseModel):
@@ -1670,208 +1773,355 @@ if __name__ == "__main__":
 
 --- FIN: app/scripts/parts_smoke.py ---
 
---- INICIO: app/services/odoo_service.py ---
+--- INICIO: app/external/odoo_client.py ---
 
+import xmlrpc.client
+import logging
 from typing import Any, Dict, List, Optional
 import httpx
-
 from ..config import settings
-from ..decorators import retry_on_exception, log_execution
-from .base_service import BaseService  # Importamos la clase base
+
+log = logging.getLogger("app.llm.odoo_client")
 
 
-class OdooService(BaseService):  # Hereda de BaseService
+class OdooClient:
     """
-    Capa de servicio que abstrae la complejidad de la API de Odoo.
-    Actúa como una fachada, exponiendo métodos de negocio claros
-    y manejando la comunicación, autenticación y errores internamente.
+    Cliente asíncrono para la API XML-RPC de Odoo, adaptado para FastAPI.
     """
 
     def __init__(self):
-        super().__init__()  # Llama al constructor de la clase base para inicializar el logger
-        # --- LÓGICA DE SIMULACIÓN MEJORADA ---
-        # Ahora se controla desde las variables de entorno
-        self.is_simulation = settings.odoo_simulation_mode
-        if self.is_simulation:
-            self.log.warning("OdooService está operando en MODO SIMULACIÓN.")
-        else:
-            self.log.info("OdooService está operando en MODO REAL.")
-            # Configuración para una conexión real a Odoo
-            # self.url = f"{settings.odoo_url}/jsonrpc"
-            # self.db = settings.odoo_db
-            # self.user = settings.odoo_user
-            # self.password = settings.odoo_password
-            # self._uid = None
+        self.url = settings.odoo_url
+        self.db = settings.odoo_db
+        self.username = settings.odoo_username
+        self.password = settings.odoo_password
+        self._uid: Optional[int] = None
+        self._client = httpx.AsyncClient(timeout=30.0)
 
-    @retry_on_exception(max_retries=2, delay=1, exception_to_catch=httpx.RequestError)
-    async def _rpc_call(self, service: str, method: str, args: list) -> Dict[str, Any]:
+        if not all([self.url, self.db, self.username, self.password]):
+            raise ValueError("Faltan una o más configuraciones de Odoo en el entorno.")
+
+        if self.url is None:
+            raise ValueError("La configuración 'odoo_url' no puede ser None.")
+
+        self.common_url = f"{self.url.rstrip('/')}/xmlrpc/2/common"
+        self.object_url = f"{self.url.rstrip('/')}/xmlrpc/2/object"
+
+    async def _get_uid(self) -> int:
+        """Autentica y cachea el UID del usuario."""
+        if self._uid is not None:
+            return self._uid
+
+        params = (self.db, self.username, self.password, {})
+        payload = xmlrpc.client.dumps(params, "authenticate")
+
+        response = await self._client.post(
+            self.common_url, content=payload, headers={"Content-Type": "text/xml"}
+        )
+        response.raise_for_status()
+
+        result = xmlrpc.client.loads(response.content)[0][0]
+        if not result:
+            raise ConnectionRefusedError("Autenticación en Odoo falló.")
+
+        if not isinstance(result, int):
+            raise TypeError(f"El UID recibido no es un entero: {type(result).__name__}")
+
+        self._uid = result
+        log.info(f"Autenticación con Odoo exitosa. UID: {self._uid}")
+        return self._uid
+
+    async def execute_kw(
+        self,
+        model: str,
+        method: str,
+        args: List[Any],
+        kwargs: Optional[Dict[str, Any]] = None,
+    ) -> Any:
+        """Wrapper genérico para ejecutar un método en un modelo de Odoo."""
+        uid = await self._get_uid()
+        params = (self.db, uid, self.password, model, method, args, kwargs or {})
+        payload = xmlrpc.client.dumps(params, "execute_kw")
+
+        response = await self._client.post(
+            self.object_url, content=payload, headers={"Content-Type": "text/xml"}
+        )
+        response.raise_for_status()
+
+        result = xmlrpc.client.loads(response.content)[0][0]
+        if isinstance(result, dict) and result.get("faultCode"):
+            raise Exception(f"Error en Odoo: {result.get('faultString')}")
+
+        return result
+
+    # --- Helpers CRUD ---
+    async def search_read(
+        self, model: str, domain: List[Any], fields: List[str], limit: int = 0
+    ) -> List[Dict[str, Any]]:
+        kwargs = {"fields": fields, "limit": limit} if limit else {"fields": fields}
+        return await self.execute_kw(model, "search_read", [domain], kwargs)
+
+    async def create(self, model: str, vals: Dict[str, Any]) -> int:
+        return await self.execute_kw(model, "create", [vals])
+
+
+--- FIN: app/external/odoo_client.py ---
+
+--- INICIO: app/external/whatsapp_client.py ---
+
+import logging
+import httpx
+from typing import Any, Dict, Optional
+from ..config import settings
+from ..decorators import retry_on_exception
+
+log = logging.getLogger("app.clients.whatsapp")
+
+
+class WhatsAppClient:
+    """
+    Cliente dedicado para interactuar con la API de Meta para WhatsApp.
+    """
+
+    def __init__(self):
+        # La URL base ahora es para la API de Graph en general
+        self.base_api_url = "https://graph.facebook.com/v20.0"
+        self.messages_url = (
+            f"{self.base_api_url}/{settings.whatsapp_phone_number_id}/messages"
+        )
+        self.headers = {
+            "Authorization": f"Bearer {settings.whatsapp_access_token}",
+            "Content-Type": "application/json",
+        }
+        self.http_client = httpx.AsyncClient(timeout=30.0)
+
+    @retry_on_exception(max_retries=2, delay=1)
+    async def get_media_url(self, media_id: str) -> Optional[Dict[str, Any]]:
         """
-        Método central para realizar llamadas JSON-RPC a Odoo.
-        Maneja la autenticación y la estructura de la petición.
+        NUEVO: Obtiene la información de un medio (imagen) a partir de su ID.
+        Devuelve un diccionario con la URL de descarga y otros metadatos.
         """
-        if self.is_simulation:
-            # Lógica de simulación para no requerir conexión
-            self.log.info(
-                f"SIMULACIÓN de llamada RPC: service={service}, method={method}"
+        if settings.whatsapp_simulation_mode:
+            log.warning("get_media_url no funciona en modo simulación.")
+            return None
+
+        url = f"{self.base_api_url}/{media_id}"
+        try:
+            response = await self.http_client.get(
+                url, headers={"Authorization": self.headers["Authorization"]}
             )
-            if method == "search_read" and args[0] == "res.partner":
-                return []  # Simula que el contacto no existe
-            if method == "create" and args[0] == "res.partner":
-                return 999  # Simula creación de contacto
-            if method == "create" and args[0] == "crm.lead":
-                return 123  # Simula creación de oportunidad
-            if method == "create" and args[0] == "sale.order":
-                return 456  # Simula creación de cotización
-            return {}
+            response.raise_for_status()
+            log.info(f"Media info retrieved for id {media_id}")
+            return response.json()
+        except httpx.HTTPStatusError as e:
+            log.error(
+                f"Error getting media URL for {media_id}: {e.response.status_code} - {e.response.text}",
+                exc_info=True,
+            )
+            return None
 
-        # Lógica real (descomentar cuando se use)
-        # async with httpx.AsyncClient() as client:
-        #     if not self._uid:
-        #         # Lógica de autenticación...
-        #         pass
+    @retry_on_exception(max_retries=3, delay=2)
+    async def send_text_message(self, to_phone_number: str, text: str):
+        """
+        Envía un mensaje de texto simple a un número de teléfono.
+        """
+        if settings.whatsapp_simulation_mode:
+            log.info(
+                {
+                    "event": "whatsapp_client.simulation",
+                    "to": to_phone_number,
+                    "body": text,
+                }
+            )
+            return
 
-        #     payload = { ... }
-        #     response = await client.post(self.url, json=payload, timeout=15.0)
-        #     response.raise_for_status()
-        #     result = response.json()
-        #     if "error" in result:
-        #         log.error(f"Error RPC Odoo: {result['error']}")
-        #         raise ConnectionError(f"Error en API Odoo: {result['error']}")
-        #     return result.get("result")
-        return {}
+        payload = {
+            "messaging_product": "whatsapp",
+            "to": to_phone_number,
+            "type": "text",
+            "text": {"body": text},
+        }
+
+        try:
+            response = await self.http_client.post(
+                self.messages_url, headers=self.headers, json=payload
+            )
+            response.raise_for_status()
+            log.info(
+                {
+                    "event": "whatsapp_client.send.success",
+                    "to": to_phone_number,
+                    "response_code": response.status_code,
+                }
+            )
+        except httpx.HTTPStatusError as e:
+            log.error(
+                {
+                    "event": "whatsapp_client.send.error",
+                    "to": to_phone_number,
+                    "error_code": e.response.status_code,
+                    "error_body": e.response.text,
+                },
+                exc_info=True,
+            )
+            raise
+
+
+--- FIN: app/external/whatsapp_client.py ---
+
+--- INICIO: app/services/odoo_service.py ---
+
+import logging
+from typing import Any, Dict, Optional
+
+from app.decorators.logging import log_execution
+from app.external.odoo_client import OdooClient
+from app.services.base import BaseService
+from ..config import settings
+
+
+class OdooService(BaseService):
+    """
+    Servicio que encapsula la lógica de negocio para interactuar con Odoo.
+    Utiliza OdooClient para las llamadas reales a la API.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self.is_simulation = settings.odoo_simulation_mode
+        if not self.is_simulation:
+            self.client = OdooClient()
+        self.log.warning(
+            "OdooService está operando en MODO SIMULACIÓN."
+            if self.is_simulation
+            else "OdooService está operando en MODO REAL."
+        )
 
     @log_execution
-    async def _find_or_create_partner(
-        self, phone: str, name: Optional[str] = None
-    ) -> int:
+    async def _find_or_create_partner(self, phone: str) -> int:
         """
-        Busca un contacto por teléfono. Si no lo encuentra, lo crea.
-        Devuelve el ID del partner en Odoo.
+        Busca un contacto (res.partner) por teléfono. Si no existe, lo crea.
+        Devuelve el ID del partner.
         """
-        search_domain = [("phone", "=", phone)]
+        if self.is_simulation:
+            self.log.info(f"SIMULACIÓN: Buscando partner con teléfono {phone}.")
+            # Simulamos que no lo encontramos para forzar la creación
+            self.log.info("SIMULACIÓN: Partner no encontrado, creando uno nuevo.")
+            return 999  # Devuelve un ID falso
+
+        domain = [("phone", "=", phone)]
         fields = ["id", "name"]
-        partners = await self._rpc_call(
-            "object",
-            "execute_kw",
-            [
-                "res.partner",
-                "search_read",
-                [search_domain],
-                {"fields": fields, "limit": 1},
-            ],
-        )
+        partners = await self.client.search_read("res.partner", domain, fields, limit=1)
 
         if partners:
             partner_id = partners[0]["id"]
-            self.log.info(f"Contacto encontrado en Odoo con ID: {partner_id}")
+            self.log.info(f"Partner encontrado con ID: {partner_id}")
             return partner_id
 
-        self.log.info(
-            f"Contacto con teléfono {phone} no encontrado. Creando uno nuevo."
-        )
-        partner_data = {
-            "name": name or f"Cliente WhatsApp {phone}",
+        self.log.info(f"Partner con teléfono {phone} no encontrado. Creando uno nuevo.")
+        partner_vals = {
+            "name": f"Cliente WhatsApp {phone}",
             "phone": phone,
         }
-        new_partner_id = await self._rpc_call(
-            "object", "execute_kw", ["res.partner", "create", [partner_data]]
-        )
-        self.log.info(f"Nuevo contacto creado en Odoo con ID: {new_partner_id}")
-        return new_partner_id
+        partner_id = await self.client.create("res.partner", partner_vals)
+        self.log.info(f"Nuevo partner creado con ID: {partner_id}")
+        return partner_id
 
     @log_execution
     async def create_opportunity_for_assistance(
-        self, customer_query: str, customer_phone: str, chat_summary: str
+        self, customer_query: str, chat_summary: str, customer_phone: str
     ) -> Dict[str, Any]:
         """
-        Orquesta el flujo completo para crear una oportunidad de venta
-        cuando el bot necesita escalar a un humano.
+        Crea una Oportunidad (crm.lead) y devuelve un número de ticket amigable.
         """
-        try:
-            partner_id = await self._find_or_create_partner(phone=customer_phone)
+        partner_id = await self._find_or_create_partner(customer_phone)
+        title = f"Asistencia WhatsApp: {customer_query[:50]}"
+        description = (
+            f"Consulta Original:\n{customer_query}\n\n"
+            f"Resumen de Interacción:\n{chat_summary}"
+        )
 
-            title = f"Solicitud WhatsApp: {customer_query[:40]}..."
-            description = (
-                f"Consulta Original del Cliente:\n---\n{customer_query}\n---\n\n"
-                f"Resumen de la Interacción del Bot:\n---\n{chat_summary}\n---\n\n"
-                f"Contacto: {customer_phone}"
-            )
-
-            opportunity_data = {
-                "name": title,
-                "partner_id": partner_id,
-                "type": "opportunity",
-                "description": description,
-            }
-
-            opportunity_id = await self._rpc_call(
-                "object", "execute_kw", ["crm.lead", "create", [opportunity_data]]
-            )
-
+        if self.is_simulation:
             self.log.info(
-                f"Oportunidad creada con ID: {opportunity_id} para el partner ID: {partner_id}"
+                f"SIMULACIÓN: Creando oportunidad para partner ID {partner_id}."
             )
-            return {"success": True, "opportunity_id": opportunity_id}
+            return {"success": True, "ticket_reference": "Ticket #123"}
 
-        except Exception as e:
-            log.exception("Error al crear la oportunidad de asistencia.")
-            return {"success": False, "error": str(e)}
+        lead_vals = {
+            "name": title,
+            "partner_id": partner_id,
+            "description": description,
+            "type": "opportunity",
+        }
+        lead_id = await self.client.create("crm.lead", lead_vals)
+        self.log.info(f"Oportunidad creada con ID: {lead_id} para partner {partner_id}")
+
+        ticket_reference = f"Ticket #{lead_id}"
+        return {"success": True, "ticket_reference": ticket_reference}
 
     @log_execution
     async def create_quotation(
-        self, customer_phone: str, products: List[Dict[str, Any]]
+        self, products: list, customer_phone: str
     ) -> Dict[str, Any]:
         """
-        Orquesta el flujo para crear una cotización en estado de borrador.
+        Crea un borrador de Cotización (sale.order) y devuelve el nombre oficial (ej. SO001).
         """
-        # (Lógica futura) Aquí se necesitaría un paso para mapear
-        # el 'product_id' de tu DB al 'id' del producto en Odoo.
-        # Por ahora, se asume un mapeo 1:1 o se usan placeholders.
-        self.log.info(
-            f"Iniciando creación de cotización para {customer_phone} con {len(products)} productos."
-        )
+        if not products:
+            return {"success": False, "error": "No se proporcionaron productos."}
 
-        try:
-            partner_id = await self._find_or_create_partner(phone=customer_phone)
+        partner_id = await self._find_or_create_partner(customer_phone)
 
-            order_lines = []
-            for item in products:
-                # En un caso real, buscarías el producto en Odoo aquí
-                # odoo_product_id = await self._find_odoo_product(item['product_id'])
-                order_lines.append(
-                    (
-                        0,
-                        0,
-                        {
-                            "product_id": 1,  # Placeholder - ID del producto en Odoo
-                            "product_uom_qty": item.get("quantity", 1),
-                        },
-                    )
-                )
-
-            quotation_data = {
-                "partner_id": partner_id,
-                "order_line": order_lines,
-                "state": "draft",
-            }
-
-            quotation_id = await self._rpc_call(
-                "object", "execute_kw", ["sale.order", "create", [quotation_data]]
+        if self.is_simulation:
+            self.log.info(
+                f"SIMULACIÓN: Creando cotización para partner ID {partner_id} con {len(products)} productos."
             )
-
-            # En Odoo real, se obtendría el access_token para construir la URL
-            quotation_url = f"https://{settings.stage}.odoo.com/my/orders/{quotation_id}?access_token=SIMULATED_TOKEN"
-
-            self.log.info(f"Cotización creada con ID: {quotation_id}")
             return {
                 "success": True,
-                "quotation_id": quotation_id,
-                "quotation_url": quotation_url,
+                "quotation_name": "SO456",
+                "quotation_url": f"http://odoo.test/web#id=456&model=sale.order",
             }
 
-        except Exception as e:
-            self.log.exception("Error al crear la cotización.")
-            return {"success": False, "error": str(e)}
+        order_lines = []
+        for p in products:
+            try:
+                product_id_odoo = int(p["product_id"])
+                order_lines.append(
+                    (0, 0, {"product_id": product_id_odoo, "product_uom_qty": 1})
+                )
+            except (ValueError, KeyError):
+                self.log.warning(f"Producto inválido o sin ID: {p}. Saltando línea.")
+                continue
+
+        if not order_lines:
+            return {
+                "success": False,
+                "error": "Ningún producto válido para crear la cotización.",
+            }
+
+        quotation_vals = {
+            "partner_id": partner_id,
+            "order_line": order_lines,
+        }
+
+        quotation_id = await self.client.create("sale.order", quotation_vals)
+        self.log.info(f"Borrador de cotización creado con ID: {quotation_id}")
+
+        # Leemos el registro recién creado para obtener su nombre legible (ej. "SO001")
+        quotation_data = await self.client.search_read(
+            "sale.order", [("id", "=", quotation_id)], ["name"], limit=1
+        )
+        quotation_name = (
+            quotation_data[0]["name"] if quotation_data else str(quotation_id)
+        )
+
+        quotation_url = (
+            f"{self.client.url}/web#id={quotation_id}&view_type=form&model=sale.order"
+        )
+
+        return {
+            "success": True,
+            "quotation_name": quotation_name,
+            "quotation_url": quotation_url,
+        }
 
 
 --- FIN: app/services/odoo_service.py ---
@@ -1880,25 +2130,25 @@ class OdooService(BaseService):  # Hereda de BaseService
 
 import logging
 import re
-from typing import Any, Dict, List
+import base64
+from typing import Any, Dict, List, Optional
 
+import httpx
+from pydantic import ValidationError
+
+from app.config import settings
+from app.external.whatsapp_client import WhatsAppClient
 from app.llm.ollama_client import OllamaClient
 from app.repositories.idempotency_repo import IdempotencyRepository
-from app.schemas.whatsapp import WhatsAppMessage
-from app.services.base import BaseService
+from app.schemas.whatsapp import WhatsAppMessage, WhatsAppWebhook
 from ..repositories.message_repo import MessageRepository
 from ..agent.executor import ToolExecutor
 from ..utils.prompt_loader import get_system_prompt
 from ..decorators import idempotency_check
 
 
-class WhatsAppService(BaseService):
-    """
-    Orquesta el flujo de mensajes de principio a fin.
-    Implementa la limpieza de respuestas y el guardado optimizado del historial.
-    """
-
-    MAX_TURNS = 3  # Máximo de 3 intercambios herramienta <-> LLM para evitar bucles.
+class WhatsAppService:
+    MAX_TURNS = 3
 
     def __init__(
         self,
@@ -1907,95 +2157,159 @@ class WhatsAppService(BaseService):
         llm_client: OllamaClient,
         tool_executor: ToolExecutor,
         tool_specs: List[Dict[str, Any]],
+        whatsapp_client: WhatsAppClient,
     ):
         self.msg_repo = msg_repo
         self.idempotency_repo = idempotency_repo
         self.llm = llm_client
         self.executor = tool_executor
         self.tool_specs = tool_specs
+        self.whatsapp_client = whatsapp_client
         self.log = logging.getLogger("app.services.whatsapp")
         self.trace_log = logging.getLogger("app.agent.trace")
 
+    async def _download_and_encode_image(self, media_id: str) -> Optional[str]:
+        """
+        NUEVO: Orquesta la obtención de la URL, la descarga y la codificación a Base64.
+        """
+        media_info = await self.whatsapp_client.get_media_url(media_id)
+        if not media_info or "url" not in media_info:
+            self.log.error(f"Failed to get media URL for ID: {media_id}")
+            return None
+
+        image_url = media_info["url"]
+        headers = {"Authorization": f"Bearer {settings.whatsapp_access_token}"}
+
+        try:
+            async with httpx.AsyncClient() as client:
+                response = await client.get(image_url, headers=headers)
+                response.raise_for_status()
+                image_bytes = response.content
+
+            # Validar el tipo de contenido si es posible (ej. 'image/jpeg')
+            content_type = response.headers.get("content-type", "").lower()
+            if not content_type.startswith("image/"):
+                self.log.warning(f"Downloaded content is not an image: {content_type}")
+                return None
+
+            return base64.b64encode(image_bytes).decode("utf-8")
+        except httpx.HTTPStatusError as e:
+            self.log.error(f"HTTP error downloading image: {e}", exc_info=True)
+            return None
+        except Exception as e:
+            self.log.error(
+                f"Failed to process image from URL {image_url}: {e}", exc_info=True
+            )
+            return None
+
     def _clean_response(self, text: str) -> str:
-        """
-        Elimina cualquier bloque de pensamiento <think>...</think> de la respuesta final
-        utilizando una expresión regular.
-        """
-        # La expresión regular busca el tag <think>, seguido de cualquier caracter (.),
-        # de forma no codiciosa (*?), hasta encontrar el tag de cierre </think>.
-        # re.DOTALL asegura que '.' también coincida con saltos de línea.
         cleaned_text = re.sub(r"<think>.*?</think>", "", text, flags=re.DOTALL)
         return cleaned_text.strip()
 
-    def _reconstruct_history(
-        self, history_docs: List[Dict[str, Any]]
-    ) -> List[Dict[str, Any]]:
-        """
-        Reconstruye el historial de mensajes en el formato que espera la API de Ollama
-        a partir de los documentos guardados en la base de datos.
-        """
-        messages = [{"role": "system", "content": get_system_prompt()}]
-        for doc in history_docs:
-            if doc["role"] == "user":
-                messages.append({"role": "user", "content": doc["content"]})
-            elif doc["role"] == "assistant":
-                # Para el historial, solo nos interesa el contenido de texto final.
-                # La lógica de tool-calling se maneja en tiempo real y no se guarda.
-                messages.append({"role": "assistant", "content": doc["content"]})
-        return messages
+    async def process_webhook_payload(self, payload: Dict[str, Any]):
+        self.log.info(
+            {
+                "event": "webhook.background_processing.start",
+                "payload_snippet": str(payload)[:200],
+            }
+        )
+        try:
+            # Validación con Pydantic para asegurar la estructura
+            data = WhatsAppWebhook.model_validate(payload)
+            change = data.entry[0].changes[0]
+
+            if not change.value.messages:
+                self.log.info(
+                    "Payload ignorado: No es un mensaje de usuario (probablemente un estado)."
+                )
+                return
+
+            first_msg: WhatsAppMessage = change.value.messages[0]
+
+            # Permitimos mensajes de texto e imagen
+            if first_msg.type not in ["text", "image"]:
+                self.log.info(f"Mensaje de tipo '{first_msg.type}' ignorado.")
+                # Opcional: enviar un mensaje de "no soportado"
+                await self.whatsapp_client.send_text_message(
+                    to_phone_number=first_msg.from_number,
+                    text="Lo siento, solo puedo procesar mensajes de texto e imágenes.",
+                )
+                return
+
+            await self.handle_incoming_message(first_msg)
+
+        except ValidationError as e:
+            self.log.warning(f"Payload de WhatsApp inválido: {e}")
+        except Exception as e:
+            self.log.error(
+                f"Error procesando el payload en segundo plano: {e}", exc_info=True
+            )
 
     @idempotency_check
-    async def handle_incoming_message(self, message: WhatsAppMessage) -> Dict[str, Any]:
-        """
-        Punto de entrada que maneja el ciclo completo de "tool calling" con lógica optimizada.
-        """
+    async def handle_incoming_message(self, message: WhatsAppMessage):
         session_id = message.from_number
-        body = message.text.body.strip()
+        user_content = message.text.body if message.text else ""
 
-        self.log.info({"event": "wa.incoming", "wa_id": session_id, "body": body})
+        # --- Lógica Multimodal ---
+        image_analysis_result = None
+        if message.type == "image" and message.image:
+            self.log.info(f"Processing image message from {session_id}")
+            image_b64 = await self._download_and_encode_image(message.image.id)
+            if image_b64:
+                image_analysis_result = await self.llm.analyze_image(
+                    image_b64, user_content
+                )
+                user_content = image_analysis_result
+            else:
+                user_content = "Error: No se pudo procesar la imagen enviada."
 
-        # 1. Guardar mensaje entrante del usuario (esencial para el historial)
-        await self.msg_repo.append_message(session_id, "user", body)
+        if not user_content.strip():
+            self.log.warning("User content is empty, skipping agent.")
+            return
 
-        # 2. Cargar historial y preparar mensajes para el LLM
+        self.log.info(
+            {"event": "wa.incoming", "from": session_id, "content": user_content}
+        )
+        await self.msg_repo.append_message(session_id, "user", user_content)
+
         history_docs = await self.msg_repo.get_thread(session_id, limit=20)
-        messages = self._reconstruct_history(history_docs)
+        messages = [{"role": "system", "content": get_system_prompt()}]
+        for doc in history_docs:
+            if doc["role"] in [
+                "user",
+                "assistant",
+                "tool",
+            ]:
+                messages.append(
+                    {
+                        k: v
+                        for k, v in doc.items()
+                        if k in ["role", "content", "tool_calls"]
+                    }
+                )
 
-        # --- 3. Bucle principal del Agente (opera en memoria) ---
         final_message = "No pude procesar tu solicitud. Un ejecutivo te contactará."
-
         for turn in range(self.MAX_TURNS):
             self.trace_log.info(
                 f"--- AGENT TURN {turn + 1} --- | History Size: {len(messages)} messages"
             )
-
             response_content, tool_calls = await self.llm.chat_and_plan(
                 messages, self.tool_specs
             )
 
+            # Guardamos el pensamiento del asistente
+            assistant_message = {"role": "assistant", "content": response_content}
+            if tool_calls:
+                assistant_message["tool_calls"] = tool_calls
+            messages.append(assistant_message)
+
             if not tool_calls:
-                self.trace_log.info("Plan: No tool calls. Responding to user.")
                 final_message = response_content
                 break
 
-            planned_tools = ", ".join(
-                [tc.get("function", {}).get("name", "N/A") for tc in tool_calls]
-            )
-            self.trace_log.info(f"Plan: Execute tools -> {planned_tools}")
+            tool_results = await self.executor.execute_calls(tool_calls, session_id)
 
-            # Añadir el plan del asistente a la conversación EN MEMORIA
-            messages.append(
-                {
-                    "role": "assistant",
-                    "content": response_content,
-                    "tool_calls": tool_calls,
-                }
-            )
-
-            # Ejecutar herramientas
-            tool_results = await self.executor.execute_calls(tool_calls)
-
-            # Añadir los resultados a la conversación EN MEMORIA
+            # Añadimos los resultados de las herramientas al historial
             for result in tool_results:
                 messages.append(
                     {
@@ -2006,29 +2320,24 @@ class WhatsAppService(BaseService):
                     }
                 )
         else:
-            final_message = "He realizado varios pasos sin llegar a una conclusión. Un ejecutivo te contactará."
+            final_message = "He realizado varios pasos sin llegar a una conclusión."
             self.trace_log.warning("Agent finished due to max turns.")
 
-        # 4. Limpiar, guardar y responder
         cleaned_final_message = self._clean_response(final_message)
+        if not cleaned_final_message:
+            self.log.warning(
+                "La respuesta final del LLM quedó vacía. Enviando mensaje de fallback."
+            )
+            cleaned_final_message = (
+                "No estoy seguro de cómo responder. Un agente te contactará."
+            )
 
-        # Guardar solo la respuesta final y limpia del asistente
         await self.msg_repo.append_message(
             session_id, "assistant", cleaned_final_message
         )
-        self.log.info(
-            {"event": "wa.reply", "wa_id": session_id, "body": cleaned_final_message}
+        await self.whatsapp_client.send_text_message(
+            to_phone_number=session_id, text=cleaned_final_message
         )
-
-        return {
-            "ok": True,
-            "reply": {
-                "messaging_product": "whatsapp",
-                "to": session_id,
-                "type": "text",
-                "text": {"body": cleaned_final_message},
-            },
-        }
 
 
 --- FIN: app/services/whatsapp_service.py ---

@@ -1,201 +1,152 @@
-from typing import Any, Dict, List, Optional
-import httpx
+import logging
+from typing import Any, Dict, Optional
 
+from app.decorators.logging import log_execution
+from app.external.odoo_client import OdooClient
 from app.services.base import BaseService
-
 from ..config import settings
-from ..decorators import retry_on_exception, log_execution
 
 
-class OdooService(BaseService):  # Hereda de BaseService
+class OdooService(BaseService):
     """
-    Capa de servicio que abstrae la complejidad de la API de Odoo.
-    Actúa como una fachada, exponiendo métodos de negocio claros
-    y manejando la comunicación, autenticación y errores internamente.
+    Servicio que encapsula la lógica de negocio para interactuar con Odoo.
+    Utiliza OdooClient para las llamadas reales a la API.
     """
 
     def __init__(self):
-        super().__init__()  # Llama al constructor de la clase base para inicializar el logger
-        # --- LÓGICA DE SIMULACIÓN MEJORADA ---
-        # Ahora se controla desde las variables de entorno
+        super().__init__()
         self.is_simulation = settings.odoo_simulation_mode
-        if self.is_simulation:
-            self.log.warning("OdooService está operando en MODO SIMULACIÓN.")
-        else:
-            self.log.info("OdooService está operando en MODO REAL.")
-            # Configuración para una conexión real a Odoo
-            # self.url = f"{settings.odoo_url}/jsonrpc"
-            # self.db = settings.odoo_db
-            # self.user = settings.odoo_user
-            # self.password = settings.odoo_password
-            # self._uid = None
-
-    @retry_on_exception(max_retries=2, delay=1, exception_to_catch=httpx.RequestError)
-    async def _rpc_call(self, service: str, method: str, args: list) -> Dict[str, Any]:
-        """
-        Método central para realizar llamadas JSON-RPC a Odoo.
-        Maneja la autenticación y la estructura de la petición.
-        """
-        if self.is_simulation:
-            # Lógica de simulación para no requerir conexión
-            self.log.info(
-                f"SIMULACIÓN de llamada RPC: service={service}, method={method}"
-            )
-            if method == "search_read" and args[0] == "res.partner":
-                return []  # Simula que el contacto no existe
-            if method == "create" and args[0] == "res.partner":
-                return 999  # Simula creación de contacto
-            if method == "create" and args[0] == "crm.lead":
-                return 123  # Simula creación de oportunidad
-            if method == "create" and args[0] == "sale.order":
-                return 456  # Simula creación de cotización
-            return {}
-
-        # Lógica real (descomentar cuando se use)
-        # async with httpx.AsyncClient() as client:
-        #     if not self._uid:
-        #         # Lógica de autenticación...
-        #         pass
-
-        #     payload = { ... }
-        #     response = await client.post(self.url, json=payload, timeout=15.0)
-        #     response.raise_for_status()
-        #     result = response.json()
-        #     if "error" in result:
-        #         log.error(f"Error RPC Odoo: {result['error']}")
-        #         raise ConnectionError(f"Error en API Odoo: {result['error']}")
-        #     return result.get("result")
-        return {}
+        if not self.is_simulation:
+            self.client = OdooClient()
+        self.log.warning(
+            "OdooService está operando en MODO SIMULACIÓN."
+            if self.is_simulation
+            else "OdooService está operando en MODO REAL."
+        )
 
     @log_execution
-    async def _find_or_create_partner(
-        self, phone: str, name: Optional[str] = None
-    ) -> int:
+    async def _find_or_create_partner(self, phone: str) -> int:
         """
-        Busca un contacto por teléfono. Si no lo encuentra, lo crea.
-        Devuelve el ID del partner en Odoo.
+        Busca un contacto (res.partner) por teléfono. Si no existe, lo crea.
+        Devuelve el ID del partner.
         """
-        search_domain = [("phone", "=", phone)]
+        if self.is_simulation:
+            self.log.info(f"SIMULACIÓN: Buscando partner con teléfono {phone}.")
+            # Simulamos que no lo encontramos para forzar la creación
+            self.log.info("SIMULACIÓN: Partner no encontrado, creando uno nuevo.")
+            return 999  # Devuelve un ID falso
+
+        domain = [("phone", "=", phone)]
         fields = ["id", "name"]
-        partners = await self._rpc_call(
-            "object",
-            "execute_kw",
-            [
-                "res.partner",
-                "search_read",
-                [search_domain],
-                {"fields": fields, "limit": 1},
-            ],
-        )
+        partners = await self.client.search_read("res.partner", domain, fields, limit=1)
 
         if partners:
             partner_id = partners[0]["id"]
-            self.log.info(f"Contacto encontrado en Odoo con ID: {partner_id}")
+            self.log.info(f"Partner encontrado con ID: {partner_id}")
             return partner_id
 
-        self.log.info(
-            f"Contacto con teléfono {phone} no encontrado. Creando uno nuevo."
-        )
-        partner_data = {
-            "name": name or f"Cliente WhatsApp {phone}",
+        self.log.info(f"Partner con teléfono {phone} no encontrado. Creando uno nuevo.")
+        partner_vals = {
+            "name": f"Cliente WhatsApp {phone}",
             "phone": phone,
         }
-        new_partner_id = await self._rpc_call(
-            "object", "execute_kw", ["res.partner", "create", [partner_data]]
-        )
-        self.log.info(f"Nuevo contacto creado en Odoo con ID: {new_partner_id}")
-        return new_partner_id
+        partner_id = await self.client.create("res.partner", partner_vals)
+        self.log.info(f"Nuevo partner creado con ID: {partner_id}")
+        return partner_id
 
     @log_execution
     async def create_opportunity_for_assistance(
-        self, customer_query: str, customer_phone: str, chat_summary: str
+        self, customer_query: str, chat_summary: str, customer_phone: str
     ) -> Dict[str, Any]:
         """
-        Orquesta el flujo completo para crear una oportunidad de venta
-        cuando el bot necesita escalar a un humano.
+        Crea una Oportunidad (crm.lead) y devuelve un número de ticket amigable.
         """
-        try:
-            partner_id = await self._find_or_create_partner(phone=customer_phone)
+        partner_id = await self._find_or_create_partner(customer_phone)
+        title = f"Asistencia WhatsApp: {customer_query[:50]}"
+        description = (
+            f"Consulta Original:\n{customer_query}\n\n"
+            f"Resumen de Interacción:\n{chat_summary}"
+        )
 
-            title = f"Solicitud WhatsApp: {customer_query[:40]}..."
-            description = (
-                f"Consulta Original del Cliente:\n---\n{customer_query}\n---\n\n"
-                f"Resumen de la Interacción del Bot:\n---\n{chat_summary}\n---\n\n"
-                f"Contacto: {customer_phone}"
-            )
-
-            opportunity_data = {
-                "name": title,
-                "partner_id": partner_id,
-                "type": "opportunity",
-                "description": description,
-            }
-
-            opportunity_id = await self._rpc_call(
-                "object", "execute_kw", ["crm.lead", "create", [opportunity_data]]
-            )
-
+        if self.is_simulation:
             self.log.info(
-                f"Oportunidad creada con ID: {opportunity_id} para el partner ID: {partner_id}"
+                f"SIMULACIÓN: Creando oportunidad para partner ID {partner_id}."
             )
-            return {"success": True, "opportunity_id": opportunity_id}
+            return {"success": True, "ticket_reference": "Ticket #123"}
 
-        except Exception as e:
-            self.log.exception("Error al crear la oportunidad de asistencia.")
-            return {"success": False, "error": str(e)}
+        lead_vals = {
+            "name": title,
+            "partner_id": partner_id,
+            "description": description,
+            "type": "opportunity",
+        }
+        lead_id = await self.client.create("crm.lead", lead_vals)
+        self.log.info(f"Oportunidad creada con ID: {lead_id} para partner {partner_id}")
+
+        ticket_reference = f"Ticket #{lead_id}"
+        return {"success": True, "ticket_reference": ticket_reference}
 
     @log_execution
     async def create_quotation(
-        self, customer_phone: str, products: List[Dict[str, Any]]
+        self, products: list, customer_phone: str
     ) -> Dict[str, Any]:
         """
-        Orquesta el flujo para crear una cotización en estado de borrador.
+        Crea un borrador de Cotización (sale.order) y devuelve el nombre oficial (ej. SO001).
         """
-        # (Lógica futura) Aquí se necesitaría un paso para mapear
-        # el 'product_id' de tu DB al 'id' del producto en Odoo.
-        # Por ahora, se asume un mapeo 1:1 o se usan placeholders.
-        self.log.info(
-            f"Iniciando creación de cotización para {customer_phone} con {len(products)} productos."
-        )
+        if not products:
+            return {"success": False, "error": "No se proporcionaron productos."}
 
-        try:
-            partner_id = await self._find_or_create_partner(phone=customer_phone)
+        partner_id = await self._find_or_create_partner(customer_phone)
 
-            order_lines = []
-            for item in products:
-                # En un caso real, buscarías el producto en Odoo aquí
-                # odoo_product_id = await self._find_odoo_product(item['product_id'])
-                order_lines.append(
-                    (
-                        0,
-                        0,
-                        {
-                            "product_id": 1,  # Placeholder - ID del producto en Odoo
-                            "product_uom_qty": item.get("quantity", 1),
-                        },
-                    )
-                )
-
-            quotation_data = {
-                "partner_id": partner_id,
-                "order_line": order_lines,
-                "state": "draft",
-            }
-
-            quotation_id = await self._rpc_call(
-                "object", "execute_kw", ["sale.order", "create", [quotation_data]]
+        if self.is_simulation:
+            self.log.info(
+                f"SIMULACIÓN: Creando cotización para partner ID {partner_id} con {len(products)} productos."
             )
-
-            # En Odoo real, se obtendría el access_token para construir la URL
-            quotation_url = f"https://{settings.stage}.odoo.com/my/orders/{quotation_id}?access_token=SIMULATED_TOKEN"
-
-            self.log.info(f"Cotización creada con ID: {quotation_id}")
             return {
                 "success": True,
-                "quotation_id": quotation_id,
-                "quotation_url": quotation_url,
+                "quotation_name": "SO456",
+                "quotation_url": f"http://odoo.test/web#id=456&model=sale.order",
             }
 
-        except Exception as e:
-            self.log.exception("Error al crear la cotización.")
-            return {"success": False, "error": str(e)}
+        order_lines = []
+        for p in products:
+            try:
+                product_id_odoo = int(p["product_id"])
+                order_lines.append(
+                    (0, 0, {"product_id": product_id_odoo, "product_uom_qty": 1})
+                )
+            except (ValueError, KeyError):
+                self.log.warning(f"Producto inválido o sin ID: {p}. Saltando línea.")
+                continue
+
+        if not order_lines:
+            return {
+                "success": False,
+                "error": "Ningún producto válido para crear la cotización.",
+            }
+
+        quotation_vals = {
+            "partner_id": partner_id,
+            "order_line": order_lines,
+        }
+
+        quotation_id = await self.client.create("sale.order", quotation_vals)
+        self.log.info(f"Borrador de cotización creado con ID: {quotation_id}")
+
+        # Leemos el registro recién creado para obtener su nombre legible (ej. "SO001")
+        quotation_data = await self.client.search_read(
+            "sale.order", [("id", "=", quotation_id)], ["name"], limit=1
+        )
+        quotation_name = (
+            quotation_data[0]["name"] if quotation_data else str(quotation_id)
+        )
+
+        quotation_url = (
+            f"{self.client.url}/web#id={quotation_id}&view_type=form&model=sale.order"
+        )
+
+        return {
+            "success": True,
+            "quotation_name": quotation_name,
+            "quotation_url": quotation_url,
+        }

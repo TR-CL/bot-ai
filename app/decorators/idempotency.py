@@ -6,22 +6,38 @@ from ..schemas.whatsapp import WhatsAppMessage
 def idempotency_check(func):
     """
     Decorator to prevent processing duplicate incoming messages.
-    Adapted to receive the Pydantic model directly.
+    It now handles both text and image messages to generate a unique fingerprint.
     """
 
     @wraps(func)
     async def wrapper(self, msg: WhatsAppMessage, *args, **kwargs):
         session_id = msg.from_number
-        body = msg.text.body.strip()
+        content_for_fingerprint = ""
 
-        fingerprint = self.idempotency_repo.create_fingerprint(session_id, body)
+        # Lógica para manejar diferentes tipos de mensaje
+        if msg.type == "text" and msg.text:
+            content_for_fingerprint = msg.text.body.strip()
+        elif msg.type == "image" and msg.image:
+            # El ID de la imagen es único y perfecto para la idempotencia
+            content_for_fingerprint = msg.image.id
+
+        # Si no hay contenido para generar la huella, no podemos continuar
+        if not content_for_fingerprint:
+            logging.getLogger("app.decorators").warning(
+                f"Could not generate fingerprint for message type '{msg.type}'. Ignoring."
+            )
+            return
+
+        fingerprint = self.idempotency_repo.create_fingerprint(
+            session_id, content_for_fingerprint
+        )
         is_new = await self.idempotency_repo.check_and_set(fingerprint)
 
         if not is_new:
             logging.getLogger("app.decorators").warning(
                 f"Duplicate fingerprint detected: {fingerprint}. Ignoring."
             )
-            return {"ok": True, "reply": {"status": "ignored_duplicate_content"}}
+            return
 
         return await func(self, msg, *args, **kwargs)
 

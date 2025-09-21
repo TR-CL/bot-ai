@@ -1,16 +1,19 @@
 import json
 import re
 import logging
-from typing import Any, Dict, List, Tuple
+from typing import Any, Dict, List, Optional, Tuple
 import httpx
 from ..config import settings
 from ..utils.prompt_loader import get_fallback_prompt_template
+from ..decorators import retry_on_exception
 
 
 class OllamaClient:
     def __init__(self):
         self.host = settings.ollama_host
         self.model = settings.ollama_model
+        # NUEVO: Referencia al modelo de visión
+        self.vision_model = settings.ollama_vision_model
         self.tool_mode = settings.ollama_tool_mode
         self._http = httpx.AsyncClient(timeout=settings.llm_request_timeout_seconds)
         self.log = logging.getLogger("app.llm.ollama")
@@ -41,12 +44,63 @@ class OllamaClient:
 
         return []
 
+    @retry_on_exception(
+        max_retries=2, delay=2, exception_to_catch=httpx.TimeoutException
+    )
+    async def analyze_image(self, image_b64: str, user_prompt: str) -> str:
+        """
+        NUEVO: Llama al modelo de visión (LVLM) para analizar una imagen.
+        Devuelve una descripción en texto.
+        """
+        prompt_text = (
+            "You are an expert in auto parts. Analyze the following image to identify the part, "
+            "including any visible brand names, serial numbers, or part numbers (OEM). "
+            "Be precise and detailed in your description. "
+            f"The user's original query was: '{user_prompt}'"
+        )
+
+        payload = {
+            "model": self.vision_model,
+            "messages": [
+                {"role": "user", "content": prompt_text, "images": [image_b64]}
+            ],
+            "stream": False,
+        }
+
+        self.log.debug({"event": "ollama.vision_request", "model": self.vision_model})
+
+        try:
+            r = await self._http.post(f"{self.host}/api/chat", json=payload)
+            r.raise_for_status()
+            response_data = r.json()
+
+            content = response_data.get("message", {}).get("content", "")
+            self.log.info(
+                {"event": "ollama.vision_response", "content_snippet": content[:100]}
+            )
+            return content
+
+        except httpx.HTTPStatusError as e:
+            self.log.error(f"Ollama vision API error: {e.response.text}", exc_info=True)
+            return "Error: No se pudo analizar la imagen."
+        except Exception as e:
+            self.log.error(
+                f"Unexpected error in Ollama vision client: {e}", exc_info=True
+            )
+            raise
+
+    @retry_on_exception(
+        max_retries=2, delay=2, exception_to_catch=httpx.TimeoutException
+    )
     async def chat_and_plan(
-        self, messages: List[Dict[str, Any]], tools: List[Dict[str, Any]]
+        self,
+        messages: List[Dict[str, Any]],
+        tools: List[Dict[str, Any]],
     ) -> Tuple[str, List[Dict[str, Any]]]:
         """
-        Realiza una única llamada al LLM. Devuelve tanto la respuesta en texto
-        (para el usuario) como las llamadas a herramientas planificadas (para el agente).
+        Realiza una única llamada al LLM de texto. Devuelve tanto la respuesta en texto
+        como las llamadas a herramientas planificadas.
+        (El parámetro 'images' se ha movido al método específico 'analyze_image')
         """
         payload = {
             "model": self.model,
@@ -56,7 +110,7 @@ class OllamaClient:
 
         if self.tool_mode == "native":
             payload["tools"] = tools
-        else:  # Modo Fallback
+        else:
             system_prompt = messages[0].get("content", "")
             tools_spec_str = json.dumps(tools, indent=2)
             fallback_template = get_fallback_prompt_template()
@@ -68,7 +122,9 @@ class OllamaClient:
         self.log.debug(
             {
                 "event": "ollama.request_payload",
-                "payload": json.dumps(payload, ensure_ascii=False, indent=2),
+                "payload_snippet": json.dumps(payload, ensure_ascii=False, indent=2)[
+                    :500
+                ],
             }
         )
 
@@ -103,6 +159,9 @@ class OllamaClient:
                 "Hubo un error de comunicación con el asistente. Por favor, intenta más tarde.",
                 [],
             )
+        except httpx.TimeoutException as e:
+            self.log.error(f"Ollama request timed out: {e}", exc_info=True)
+            raise
         except Exception as e:
             self.log.error(f"Unexpected error in Ollama client: {e}", exc_info=True)
             return "Ocurrió un error inesperado. El problema ha sido registrado.", []
