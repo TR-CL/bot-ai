@@ -1,0 +1,127 @@
+Hola. Actúa como un ingeniero de software senior experto en Python, con amplia experiencia en arquitecturas de microservicios, FastAPI y en la construcción de agentes de IA.
+
+Contexto del Proyecto:
+
+Te proporcionaré el código de un bot de WhatsApp para la venta de repuestos. Este bot utiliza una arquitectura de Agente avanzada con componentes separados para Planner, ToolRunner y Responder.
+
+Recientemente, se ha desarrollado un microservicio externo e independiente para la transcripción de audio. Este servicio ya está en funcionamiento y es accesible en la red local.
+
+Prueba de Funcionamiento del Microservicio (Contrato de API):
+
+El microservicio de transcripción expone un endpoint POST /transcribe. Una prueba exitosa con curl confirma su comportamiento:
+
+curl -X POST [http://192.168.1.200:8000/transcribe](http://192.168.1.200:8000/transcribe) \
+-F "file=@/ruta/al/audio.opus"
+
+# Respuesta Exitosa:
+# {"text":"Busco el repuesto con OM2510023001","language":"auto"}
+
+Objetivo Principal de la Tarea:
+
+Integrar la capacidad de procesar notas de voz de WhatsApp en la aplicación principal. Para ello, implementaremos una estrategia de pre-procesamiento: cuando llegue un mensaje de audio, lo transcribiremos primero usando el microservicio externo y luego pasaremos el texto resultante al agente como si el usuario lo hubiera escrito.
+
+Archivos de Referencia:
+
+Usarás como base el código que te adjuntaré en el archivo proyecto_completo.txt.
+
+Plan de Implementación Detallado:
+
+Por favor, sigue estos pasos para implementar la nueva característica.
+
+Paso 1: Configuración del Servicio
+
+Modificar app/config.py: Añade una nueva variable de configuración para la URL del microservicio de transcripción.
+
+transcription_service_url: Optional[str] = None
+
+Añadir al .env: Esta nueva variable debe ser poblada en el archivo .env con la URL del servicio (ej: TRANSCRIPTION_SERVICE_URL="http://192.168.1.200:8000/transcribe").
+
+Paso 2: Crear un Cliente para el Servicio de Transcripción
+
+Crear el archivo app/services/transcription_service.py:
+
+Define una nueva clase TranscriptionService que herede de BaseService.
+
+Esta clase actuará como un cliente HTTP para el microservicio.
+
+Implementa un método principal: async def transcribe_audio(self, audio_bytes: bytes) -> Optional[str]:.
+
+Dentro de este método:
+
+Usa la librería httpx para hacer una petición POST a la URL definida en la configuración.
+
+La petición debe enviar los audio_bytes como un archivo en un payload multipart/form-data.
+
+Maneja la respuesta JSON, extrae el valor de la clave "text".
+
+Implementa un manejo de errores robusto (timeouts, errores de conexión, respuestas no exitosas) y registra los problemas. Devuelve None en caso de fallo.
+
+Paso 3: Integrar en el Flujo Principal (WhatsAppService)
+
+Este es el cambio más importante. Modificaremos el orquestador para que pre-procese los audios.
+
+Modificar app/services/whatsapp_service.py:
+
+Inyecta el nuevo TranscriptionService en el __init__ del WhatsAppService (recuerda actualizar app/dependencies.py para esto).
+
+Localiza el método process_webhook_payload.
+
+Dentro de este método, justo después de validar el payload y extraer el objeto msg, añade la siguiente lógica:
+
+# ... después de msg = data.entry[0]...
+
+if msg.type == "audio" and msg.audio:
+    self.log.info(f"Mensaje de audio recibido de {msg.from_number}. Iniciando transcripción.")
+
+    # 1. Descargar el audio usando el media_id
+    audio_bytes = await self.whatsapp_client.download_media(msg.audio.id)
+
+    if not audio_bytes:
+        # Enviar mensaje de error y salir
+        await self.whatsapp_client.send_text_message(msg.from_number, "Hubo un error al descargar tu nota de voz. ¿Podrías intentarlo de nuevo?")
+        return
+
+    # 2. Transcribir usando el nuevo servicio
+    transcribed_text = await self.transcription_service.transcribe_audio(audio_bytes)
+
+    if not transcribed_text:
+        # Enviar mensaje de error y salir
+        await self.whatsapp_client.send_text_message(msg.from_number, "No pude entender tu nota de voz. ¿Podrías repetirlo o escribir tu consulta?")
+        return
+
+    # 3. MUTAR EL MENSAJE: Transforma el mensaje de audio en un mensaje de texto
+    self.log.info(f"Audio transcrito a: '{transcribed_text[:100]}...'")
+    msg.type = "text"
+    msg.text = WhatsAppText(body=transcribed_text) # Asumiendo que tienes un schema Pydantic WhatsAppText
+
+# ... el resto del método continúa igual ...
+# Ahora, cuando se llame a self.handle_incoming_message(msg),
+# el mensaje ya estará en formato de texto.
+
+Modificar app/external/whatsapp_client.py:
+
+Añade un nuevo método async def download_media(self, media_id: str) -> Optional[bytes]: que obtenga la URL del medio y luego descargue su contenido binario. Puedes reutilizar gran parte de la lógica de get_media_url.
+
+Actualizar app/dependencies.py:
+
+Crea una función get_transcription_service y añádela como dependencia al get_whatsapp_service.
+
+Paso 4: Persistencia (Opcional pero Recomendado)
+
+Crear app/repositories/transcription_repo.py:
+
+Define una clase TranscriptionRepository.
+
+Crea un método async def save_transcription(...) que guarde en una nueva colección de MongoDB (transcriptions) el media_id, el texto transcrito, el idioma detectado y un timestamp. Esto es invaluable para análisis futuros.
+
+Integrar: Llama a este método desde el WhatsAppService después de una transcripción exitosa.
+
+Instrucciones Finales:
+
+Por favor, proporciona el código completo de cada archivo nuevo o modificado.
+
+Asegúrate de que el manejo de errores sea robusto, especialmente en las interacciones de red.
+
+El objetivo es que el resto de la aplicación (el Planner y demás componentes) no necesite saber que la entrada original fue un audio.
+
+Estoy listo para recibir el código refactorizado para esta nueva e importante característica.
